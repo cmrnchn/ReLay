@@ -82,9 +82,12 @@ func reduce(_ state: State, _ input: Input) -> State {
             s.progress = min(1, (dist - kLockThreshold) /
                              max(1, kActionThreshold - kLockThreshold))
             if let dir = GestureDirection(effectiveX: s.accumulatedX, effectiveY: s.accumulatedY) {
-                let next = resolvedLayout(from: state.layout, direction: dir)
-                s.layout      = next
-                s.targetFrame = frameForLayout(next, on: input.screenFrame, floatingFrame: s.startFrame)
+                s.targetFrame = computeTargetFrame(
+                    for: dir,
+                    startFrame: s.startFrame,
+                    screenFrame: input.screenFrame,
+                    progress: s.progress
+                )
             }
         }
 
@@ -93,9 +96,12 @@ func reduce(_ state: State, _ input: Input) -> State {
         let dist = max(abs(s.accumulatedX), abs(s.accumulatedY))
         if dist >= kActionThreshold {
             if let dir = GestureDirection(effectiveX: s.accumulatedX, effectiveY: s.accumulatedY) {
-                let next = resolvedLayout(from: state.layout, direction: dir)
-                s.layout      = next
-                s.targetFrame = frameForLayout(next, on: input.screenFrame, floatingFrame: s.startFrame)
+                s.targetFrame = computeTargetFrame(
+                    for: dir,
+                    startFrame: s.startFrame,
+                    screenFrame: input.screenFrame,
+                    progress: 1.0
+                )
             }
             s.hasCommitted = true
         } else {
@@ -109,51 +115,65 @@ func reduce(_ state: State, _ input: Input) -> State {
     return s
 }
 
-// MARK: - Layout resolution
+// MARK: - Frame computation for continuous gestures
 
-private func resolvedLayout(from current: WindowLayoutState, direction: GestureDirection) -> WindowLayoutState {
+private func computeTargetFrame(
+    for direction: GestureDirection,
+    startFrame: CGRect,
+    screenFrame: CGRect,
+    progress: CGFloat
+) -> CGRect {
+    let start = startFrame
+    let S = screenFrame
+
     switch direction {
-    case .up:   return .fullscreen
-    case .down: return current
-    default:    return transitions.nextState(from: current, moving: direction) ?? current
-    }
-}
+    case .up:
+        // Expand upward: move top edge up, increase height
+        let maxUpShift = max(0, start.minY - S.minY)
+        let topShift = progress * maxUpShift
+        let maxHeight = S.height - (start.minY - topShift - S.minY)
+        let heightGain = progress * (maxHeight - start.height)
+        return CGRect(
+            x: start.minX,
+            y: start.minY - topShift,
+            width: start.width,
+            height: start.height + topShift + heightGain
+        )
 
-// MARK: - Frame computation (pure math)
+    case .down:
+        // Shrink downward: reduce height, move top down
+        let minHeight = max(100, start.height * 0.2)
+        let heightLoss = progress * (start.height - minHeight)
+        return CGRect(
+            x: start.minX,
+            y: start.minY + heightLoss * 0.5,
+            width: start.width,
+            height: start.height - heightLoss
+        )
 
-private func frameForLayout(_ layout: WindowLayoutState, on screen: CGRect, floatingFrame: CGRect = .zero) -> CGRect {
-    let W = screen.width, H = screen.height
-    let X = screen.origin.x, Y = screen.origin.y
+    case .left:
+        // Move left while maintaining size, constrained by screen bounds
+        let maxLeftShift = start.minX - S.minX
+        let shift = progress * maxLeftShift
+        let newX = max(S.minX, start.minX - shift)
+        return CGRect(
+            x: newX,
+            y: start.minY,
+            width: start.width,
+            height: start.height
+        )
 
-    switch layout {
-    case .floating:
-        return floatingFrame.isEmpty ? screen : floatingFrame
-    case .fullscreen:
-        return screen
-    case .center:
-        let w = round(W * 0.72)
-        return CGRect(x: X + round((W - w) / 2), y: Y, width: w, height: H)
-    case .leftHalf:
-        return CGRect(x: X, y: Y, width: round(W * 0.5), height: H)
-    case .rightHalf:
-        let w = round(W * 0.5)
-        return CGRect(x: X + (W - w), y: Y, width: w, height: H)
-    case .leftThird:
-        return CGRect(x: X, y: Y, width: round(W / 3), height: H)
-    case .rightThird:
-        let w = round(W / 3)
-        return CGRect(x: X + W - w, y: Y, width: w, height: H)
-    case .leftTopSixth:
-        return CGRect(x: X, y: Y, width: round(W / 3), height: round(H / 2))
-    case .leftBottomSixth:
-        let h = round(H / 2)
-        return CGRect(x: X, y: Y + h, width: round(W / 3), height: h)
-    case .rightTopSixth:
-        let w = round(W / 3)
-        return CGRect(x: X + W - w, y: Y, width: w, height: round(H / 2))
-    case .rightBottomSixth:
-        let w = round(W / 3), h = round(H / 2)
-        return CGRect(x: X + W - w, y: Y + h, width: w, height: h)
+    case .right:
+        // Move right while maintaining size, constrained by screen bounds
+        let maxRightShift = S.maxX - start.maxX
+        let shift = progress * maxRightShift
+        let newX = min(S.maxX - start.width, start.minX + shift)
+        return CGRect(
+            x: newX,
+            y: start.minY,
+            width: start.width,
+            height: start.height
+        )
     }
 }
 

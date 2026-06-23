@@ -298,7 +298,7 @@ public final class LayoutLibraryController: NSWindowController {
             displayCount: NSScreen.screens.count
         ))
 
-        AppLogger.log("layout applied template=\(template.id) windows=\(AXWindowOps.allVisible().count)", subsystem: "layout")
+        Logger.log("layout applied template=\(template.id) windows=\(AXWindowOps.allVisible().count)", subsystem: "layout")
 
         dismiss()
     }
@@ -426,9 +426,6 @@ public final class LayoutLibraryController: NSWindowController {
 }
 
 // MARK: - LayoutTemplateStrip
-//
-// Horizontal hero row of large template cards. Replaces the vertical sidebar.
-// Cards render the actual slot geometry — the layout IS the thing you click.
 
 final class LayoutTemplateStrip: NSView {
     private var onSelect: (String) -> Void
@@ -527,9 +524,6 @@ final class LayoutTemplateStrip: NSView {
 }
 
 // MARK: - LayoutTemplateCard
-//
-// 148 × 90 pt. The template geometry fills ~70% of the card area.
-// Name sits below. Selected: accent fill. Hover: subtle lift.
 
 final class LayoutTemplateCard: NSView {
     let templateID: String
@@ -579,11 +573,9 @@ final class LayoutTemplateCard: NSView {
         layer?.backgroundColor = cardBG().cgColor
     }
 
-    // Draws the template slot geometry as a proportional miniature
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
 
-        // Geometry preview occupies upper portion
         let previewRect = CGRect(x: 10, y: 22, width: bounds.width - 20, height: bounds.height - 38)
         let gap: CGFloat = 2.5
 
@@ -604,7 +596,6 @@ final class LayoutTemplateCard: NSView {
             }
         }
 
-        // Name label
         let color: NSColor = isSelected ? .white : .labelColor
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 11, weight: isSelected ? .medium : .regular),
@@ -612,7 +603,6 @@ final class LayoutTemplateCard: NSView {
         ]
         name.draw(in: CGRect(x: 10, y: 6, width: bounds.width - 20, height: 16), withAttributes: attrs)
 
-        // Saved badge
         if isSaved {
             let badgeColor = isSelected ? NSColor.white.withAlphaComponent(0.7) : NSColor.controlAccentColor
             let img = NSImage(systemSymbolName: "bookmark.fill", accessibilityDescription: nil)!
@@ -779,14 +769,12 @@ final class LibraryCanvasView: NSView {
         }
     }
 
-    // Switch to a new template — full rebuild
     func switchTemplate(_ template: LayoutTemplate, assignments: [Int: String] = [:]) {
         self.template = template
         self.assignments = assignments
         buildCanvas()
     }
 
-    // Update a single slot in-place — used for drag/drop so spring plays on the live view
     func dropApp(_ appInfo: AppInfo?, intoSlot slotID: Int) {
         guard let sv = slotViews[slotID] else { return }
         sv.assignApp(appInfo)
@@ -818,11 +806,9 @@ final class LibrarySlotView: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
-    // Called from canvasView.dropApp(_:intoSlot:) — updates content then springs
     func assignApp(_ info: AppInfo?) {
         appInfo = info
         refresh()
-        // Spring plays on the now-updated view
         let spring = CASpringAnimation(keyPath: "transform.scale")
         spring.fromValue   = 1.08
         spring.toValue     = 1.0
@@ -872,8 +858,6 @@ final class LibrarySlotView: NSView {
         NSImage(systemSymbolName: "app.dashed", accessibilityDescription: nil) ?? NSImage(size: NSSize(width: 40, height: 40))
     }
 
-    // MARK: Drop destination
-
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         guard sender.draggingPasteboard.string(forType: kLayoutAppPasteboardType) != nil else { return [] }
         isDropTarget = true
@@ -899,7 +883,6 @@ final class LibrarySlotView: NSView {
     }
 
     override func draggingEnded(_ sender: NSDraggingInfo) {
-        // Reset visual state regardless of whether the drop landed here or elsewhere
         isDropTarget = false
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.12
@@ -910,7 +893,6 @@ final class LibrarySlotView: NSView {
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         guard let bid = sender.draggingPasteboard.string(forType: kLayoutAppPasteboardType) else { return false }
-        // Fire callback — controller calls assignApp(_:) back on this view
         onDrop(bid)
         return true
     }
@@ -987,7 +969,7 @@ final class LibraryAppDockView: NSView {
 
 final class LibraryAppItemView: NSView, NSDraggingSource {
     private let app: AppInfo
-    private var mouseDownPoint: NSPoint = .zero   // tracked for reliable drag threshold
+    private var mouseDownPoint: NSPoint = .zero
     private var dragging = false
 
     init(app: AppInfo) {
@@ -1029,11 +1011,10 @@ final class LibraryAppItemView: NSView, NSDraggingSource {
 
     override func mouseDragged(with event: NSEvent) {
         guard !dragging else { return }
-        // Use displacement from mouseDown, not event.deltaX/Y (which is velocity)
         let loc = event.locationInWindow
         let dx = loc.x - mouseDownPoint.x
         let dy = loc.y - mouseDownPoint.y
-        guard dx * dx + dy * dy > 16 else { return }  // 4pt threshold
+        guard dx * dx + dy * dy > 16 else { return }
         dragging = true
         layer?.backgroundColor = nil
 

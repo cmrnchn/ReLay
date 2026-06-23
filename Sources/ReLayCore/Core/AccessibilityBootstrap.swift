@@ -39,13 +39,13 @@ public enum AccessibilityBootstrap {
         timer.setEventHandler {
             if AXIsProcessTrusted() {
                 stopPolling()
-                AppLogger.log("accessibility permission granted — starting interceptor", subsystem: "startup")
+                Logger.log("accessibility permission granted — starting interceptor", subsystem: "startup")
                 onGranted()
             }
         }
         timer.resume()
         pollingTimer = timer
-        AppLogger.log("polling for accessibility permission…", subsystem: "startup")
+        Logger.log("polling for accessibility permission…", subsystem: "startup")
     }
 
     public static func stopPolling() {

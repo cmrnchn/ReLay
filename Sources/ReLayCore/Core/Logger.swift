@@ -1,28 +1,43 @@
 import Foundation
 import Cocoa
 
-public enum CrashLogger {
-    private static var logURL: URL {
+public enum Logger {
+    private static let formatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        return formatter
+    }()
+
+    private static var crashLogURL: URL {
         let paths = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)
         let libraryDirectory = paths[0].appendingPathComponent("Logs")
         try? FileManager.default.createDirectory(at: libraryDirectory, withIntermediateDirectories: true)
         return libraryDirectory.appendingPathComponent("ReLay-Crash.log")
     }
 
-    public static func setup() {
-        checkPreviousCrash()
-        NSSetUncaughtExceptionHandler { exception in
-            CrashLogger.handleException(exception)
-        }
-
-        signal(SIGABRT) { globalSignalHandler($0) }
-        signal(SIGILL)  { globalSignalHandler($0) }
-        signal(SIGSEGV) { globalSignalHandler($0) }
-        signal(SIGFPE)  { globalSignalHandler($0) }
-        signal(SIGBUS)  { globalSignalHandler($0) }
+    public static func log(_ message: String, subsystem: String) {
+        let timestamp = formatter.string(from: Date())
+        let line = "[\(timestamp)] [\(subsystem)] \(message)\n"
+        FileHandle.standardOutput.write(Data(line.utf8))
     }
 
-    public static func handleException(_ exception: NSException) {
+    public static func setupCrashHandling() {
+        checkPreviousCrash()
+        NSSetUncaughtExceptionHandler(exceptionHandler)
+
+        signal(SIGABRT, signalHandler)
+        signal(SIGILL, signalHandler)
+        signal(SIGSEGV, signalHandler)
+        signal(SIGFPE, signalHandler)
+        signal(SIGBUS, signalHandler)
+    }
+
+    private static let exceptionHandler: @convention(c) (NSException) -> Void = { exception in
+        Logger.handleException(exception)
+    }
+
+    static func handleException(_ exception: NSException) {
         let crashInfo = """
         --- UNCAUGHT EXCEPTION ---
         Date: \(Date())
@@ -36,7 +51,7 @@ public enum CrashLogger {
         saveCrash(crashInfo)
     }
 
-    public static func handleSignal(_ sig: Int32) {
+    static func handleSignal(_ sig: Int32) {
         let crashInfo = """
         --- SIGNAL RECEIVED (\(sig)) ---
         Date: \(Date())
@@ -51,38 +66,38 @@ public enum CrashLogger {
 
     private static func saveCrash(_ info: String) {
         if let data = info.data(using: .utf8) {
-            if FileManager.default.fileExists(atPath: logURL.path) {
-                if let fileHandle = try? FileHandle(forWritingTo: logURL) {
+            if FileManager.default.fileExists(atPath: crashLogURL.path) {
+                if let fileHandle = try? FileHandle(forWritingTo: crashLogURL) {
                     fileHandle.seekToEndOfFile()
                     fileHandle.write(data)
                     fileHandle.closeFile()
                 }
             } else {
-                try? data.write(to: logURL)
+                try? data.write(to: crashLogURL)
             }
         }
-        AppLogger.log("Crash detected and saved to \(logURL.path)", subsystem: "safety")
+        log("Crash detected and saved to \(crashLogURL.path)", subsystem: "safety")
     }
 
     private static func checkPreviousCrash() {
-        guard FileManager.default.fileExists(atPath: logURL.path) else { return }
-        
+        guard FileManager.default.fileExists(atPath: crashLogURL.path) else { return }
+
         DispatchQueue.main.async {
             let alert = NSAlert()
             alert.messageText = "ReLay quit unexpectedly"
             alert.informativeText = "ReLay detected a previous crash. Would you like to view the crash log?"
             alert.addButton(withTitle: "View Log")
             alert.addButton(withTitle: "Ignore & Delete")
-            
+
             if alert.runModal() == .alertFirstButtonReturn {
-                NSWorkspace.shared.open(logURL)
+                NSWorkspace.shared.open(crashLogURL)
             } else {
-                try? FileManager.default.removeItem(at: logURL)
+                try? FileManager.default.removeItem(at: crashLogURL)
             }
         }
     }
 }
 
-private func globalSignalHandler(_ sig: Int32) {
-    CrashLogger.handleSignal(sig)
+private func signalHandler(_ sig: Int32) {
+    Logger.handleSignal(sig)
 }

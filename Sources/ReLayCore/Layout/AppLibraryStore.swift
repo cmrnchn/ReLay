@@ -56,7 +56,7 @@ public final class AppLibraryStore {
             }
         }
         allApps = apps.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        AppLogger.log("app library: \(allApps.count) apps indexed", subsystem: "expose")
+        Logger.log("app library: \(allApps.count) apps indexed", subsystem: "expose")
     }
 
     public func app(bundleID: String) -> AppInfo? { byBundleID[bundleID] }

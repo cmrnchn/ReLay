@@ -27,7 +27,57 @@ enum WindowMutabilityPolicy {
 
     static let defaultDecision: WindowMutabilityDecision = .skipWindow
 
-    private static let entries: [String: WindowMutabilityProfile] = [:]
+    private static let entries: [String: WindowMutabilityProfile] = [
+        "com.apple.finder": WindowMutabilityProfile(
+            bundleID: "com.apple.finder",
+            supportsAXPosition: true,
+            supportsAXSize: true,
+            isResponsiveToAX: true,
+            lastKnownFailureRate: 0.0
+        ),
+        "com.apple.Safari": WindowMutabilityProfile(
+            bundleID: "com.apple.Safari",
+            supportsAXPosition: true,
+            supportsAXSize: true,
+            isResponsiveToAX: true,
+            lastKnownFailureRate: 0.0
+        ),
+        "com.microsoft.VSCode": WindowMutabilityProfile(
+            bundleID: "com.microsoft.VSCode",
+            supportsAXPosition: true,
+            supportsAXSize: true,
+            isResponsiveToAX: true,
+            lastKnownFailureRate: 0.0
+        ),
+        "com.googlecode.iterm2": WindowMutabilityProfile(
+            bundleID: "com.googlecode.iterm2",
+            supportsAXPosition: true,
+            supportsAXSize: true,
+            isResponsiveToAX: true,
+            lastKnownFailureRate: 0.0
+        ),
+        "com.anthropic.claudefordesktop": WindowMutabilityProfile(
+            bundleID: "com.anthropic.claudefordesktop",
+            supportsAXPosition: true,
+            supportsAXSize: true,
+            isResponsiveToAX: true,
+            lastKnownFailureRate: 0.0
+        ),
+        "com.apple.Terminal": WindowMutabilityProfile(
+            bundleID: "com.apple.Terminal",
+            supportsAXPosition: true,
+            supportsAXSize: true,
+            isResponsiveToAX: true,
+            lastKnownFailureRate: 0.0
+        ),
+        "com.apple.mail": WindowMutabilityProfile(
+            bundleID: "com.apple.mail",
+            supportsAXPosition: true,
+            supportsAXSize: true,
+            isResponsiveToAX: true,
+            lastKnownFailureRate: 0.0
+        ),
+    ]
 
     static func decision(for bundleID: String) -> WindowMutabilityDecision {
         guard let profile = entries[bundleID] else { return defaultDecision }
