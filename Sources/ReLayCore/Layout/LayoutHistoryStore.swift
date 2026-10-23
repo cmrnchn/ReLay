@@ -13,9 +13,13 @@ public final class LayoutHistoryStore {
     private var history: [AppliedLayoutEvent] = []
     private var savedLayouts: [SavedLayout] = []
     
-    private init() {
-        let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        appSupportDir = appSupport.appendingPathComponent("ReLay")
+    private convenience init() {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        self.init(directory: appSupport.appendingPathComponent("ReLay"))
+    }
+
+    init(directory: URL) {
+        appSupportDir = directory
         workspacesURL = appSupportDir.appendingPathComponent("workspaces.json")
         historyURL    = appSupportDir.appendingPathComponent("layout-history.json")
         savedLayoutsURL = appSupportDir.appendingPathComponent("saved-layouts.json")
@@ -43,14 +47,14 @@ public final class LayoutHistoryStore {
     
     private func save() {
         if let data = try? JSONEncoder().encode(workspaces) {
-            try? data.write(to: workspacesURL)
+            try? data.write(to: workspacesURL, options: .atomic)
         }
         
         if let data = try? JSONEncoder().encode(history) {
-            try? data.write(to: historyURL)
+            try? data.write(to: historyURL, options: .atomic)
         }
         if let data = try? JSONEncoder().encode(savedLayouts) {
-            try? data.write(to: savedLayoutsURL)
+            try? data.write(to: savedLayoutsURL, options: .atomic)
         }
     }
     
@@ -91,13 +95,22 @@ public final class LayoutHistoryStore {
 
     // MARK: - SavedLayout CRUD
 
-    public func saveSavedLayout(_ layout: SavedLayout) {
+    @discardableResult public func saveSavedLayout(_ layout: SavedLayout) -> Bool {
+        let previous = savedLayouts
         if let idx = savedLayouts.firstIndex(where: { $0.id == layout.id }) {
             savedLayouts[idx] = layout
         } else {
             savedLayouts.insert(layout, at: 0)
         }
-        save()
+        do {
+            let data = try JSONEncoder().encode(savedLayouts)
+            try data.write(to: savedLayoutsURL, options: .atomic)
+            return true
+        } catch {
+            savedLayouts = previous
+            Logger.log("workspace save failed: \(error.localizedDescription)", subsystem: "layout")
+            return false
+        }
     }
 
     public func deleteSavedLayout(id: UUID) {

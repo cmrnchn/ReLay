@@ -19,6 +19,11 @@ public final class LayoutLibrary: NSWindowController {
     private var slotAssignments: [Int: String] = [:]
     private var triggerWindow: AXUIElement?
     private var currentWindows: [LayoutWindowItem] = []
+    private var availableTemplates: [LayoutTemplate] = []
+    private var selectedSavedID: UUID?
+    private var restoreTask: Task<Void, Never>?
+    private var restoreOperation = WorkspaceOperationGate()
+    private var keyMonitor: Any?
 
     private var templateStrip: LayoutTemplateStrip?
     private var canvasView: LibraryCanvasView?
@@ -35,7 +40,7 @@ public final class LayoutLibrary: NSWindowController {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.collectionBehavior = [.transient, .ignoresCycle, .canJoinAllApplications, .fullScreenAuxiliary]
         super.init(window: panel)
     }
 
@@ -58,13 +63,18 @@ public final class LayoutLibrary: NSWindowController {
             recentTemplateIDs: history.getRecentTemplateIDs(),
             workspaces: history.getWorkspaces(),
             history: history.getHistory()
-        )).first
+        )).first { suggestion in
+            let assignments = LayoutAssignment.autoFill(template: suggestion.template, windows: currentWindows)
+            return fittedFrames(template: suggestion.template, assignments: assignments) != nil
+        }
 
         selectedTemplateID = suggestion?.template.id
             ?? history.getRecentTemplateIDs().first
             ?? LayoutTemplate.all.first!.id
         let template = templateByID(selectedTemplateID) ?? LayoutTemplate.all[0]
         slotAssignments = LayoutAssignment.autoFill(template: template, windows: currentWindows)
+        selectedSavedID = nil
+        availableTemplates = fittingTemplates()
 
         buildUI()
         center()
@@ -81,33 +91,46 @@ public final class LayoutLibrary: NSWindowController {
 
     public func dismiss() {
         guard isPresented else { return }
+        restoreTask?.cancel(); restoreTask = nil
+        restoreOperation.cancel()
         isPresented = false
         animateOut { [weak self] in
-            self?.window?.orderOut(nil)
-            self?.cleanupUI()
+            guard let self, !self.isPresented else { return }
+            self.window?.orderOut(nil)
+            self.cleanupUI()
         }
     }
 
     /// Returns (templateID, displayName) pairs for the most recent layouts.
     /// Used by the menu bar to populate dynamic items without exposing LayoutTemplate.
     public func recentMenuItems(max: Int = 4) -> [(id: String, name: String)] {
-        history.getRecentTemplateIDs().prefix(max).compactMap { id in
-            guard let name = LayoutTemplate.all.first(where: { $0.id == id })?.name else { return nil }
-            return (id, name)
-        }
+        let screen = WindowRuntime.mainUsableScreen()
+        let windows = AXWindowOps.allVisible()
+        return history.getRecentTemplateIDs().compactMap { id -> (id: String, name: String)? in
+            guard let template = templateByID(id) else { return nil }
+            let selected = Array(windows.prefix(template.slots.count))
+            guard LayoutFitPolicy.frames(template: template, slotIDs: Array(template.slots.prefix(selected.count)).map { $0.id },
+                minimums: selected.map { AXWindowOps.minimumSize(for: $0) }, maximums: selected.map { AXWindowOps.maximumSize(for: $0) },
+                screen: screen, gap: ReLaySettings.layoutPadding) != nil else { return nil }
+            return (id, template.name)
+        }.prefix(max).map { $0 }
     }
 
     /// Instantly tiles visible windows into the named template. Bypasses the Library UI.
     public func quickApply(templateID: String, triggerWindow: AXUIElement?) {
+        quickApply(templateID: templateID, triggerWindow: triggerWindow, windows: AXWindowOps.allVisible())
+    }
+
+    func quickApply(templateID: String, triggerWindow: AXUIElement?, windows candidates: [AXUIElement]) {
         guard let template = templateByID(templateID) else { return }
         let screen = screenForWindow(triggerWindow)
         guard screen != .zero else { return }
 
         let windows = LayoutAssignment.orderForQuickApply(
-            windows: AXWindowOps.allVisible(),
+            windows: candidates,
             trigger: triggerWindow
         )
-        applyFrames(template: template, windows: windows, screen: screen)
+        guard applyFrames(template: template, windows: windows, screen: screen) else { return }
 
         history.recordApply(event: AppliedLayoutEvent(
             layoutTemplateID: templateID,
@@ -120,9 +143,8 @@ public final class LayoutLibrary: NSWindowController {
     }
 
     public func promptSaveCurrentFromMenu() {
-        selectedTemplateID = history.getRecentTemplateIDs().first ?? LayoutTemplate.all.first!.id
-        slotAssignments = [:]
-        present(triggerWindow: nil)
+        if !isPresented { present(triggerWindow: nil) }
+        promptSaveLayout()
     }
 
     public func handleKeyCode(_ code: UInt16) {
@@ -165,8 +187,9 @@ public final class LayoutLibrary: NSWindowController {
         // Template strip — top hero row
         let strip = LayoutTemplateStrip(
             frame: CGRect(x: 0, y: h - stripH, width: w, height: stripH),
-            templates: LayoutTemplate.all,
-            savedLayouts: history.getSavedLayouts(),
+            templates: availableTemplates,
+            savedLayouts: offeredWorkspaces(),
+            unverifiedSavedIDs: Set(offeredWorkspaces().filter { !shortages($0.slotBundleIDs).isEmpty }.map { $0.id }),
             selectedID: selectedTemplateID,
             onSelect: { [weak self] id in self?.selectTemplate(id) },
             onApplySaved: { [weak self] layout in self?.applySavedLayout(layout) }
@@ -211,13 +234,17 @@ public final class LayoutLibrary: NSWindowController {
         // Close button
         fx.addSubview(makeCloseButton(in: fx))
 
-        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            self?.handleKeyCode(event.keyCode)
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.isPresented, self.window?.attachedSheet == nil else { return event }
+            self.handleKeyCode(event.keyCode)
             return event
         }
+        refreshFitUI()
     }
 
     private func cleanupUI() {
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }
         window?.contentView?.subviews.forEach { $0.removeFromSuperview() }
         templateStrip = nil; canvasView = nil; dockView = nil
     }
@@ -269,133 +296,215 @@ public final class LayoutLibrary: NSWindowController {
     // MARK: - Template Selection
 
     private func selectTemplate(_ id: String) {
+        guard restoreTask == nil else { return }
+        guard availableTemplates.contains(where: { $0.id == id }) else { return }
+        selectedSavedID = nil
         selectedTemplateID = id
         guard let template = templateByID(id) else { return }
-        slotAssignments = LayoutAssignment.autoFill(template: template, windows: currentWindows)
+        let selected = selectedWindowItems() ?? []
+        slotAssignments = LayoutAssignment.autoFill(template: template, windows: selected.isEmpty ? currentWindows : selected)
         canvasView?.switchTemplate(template, assignments: slotAssignments)
         templateStrip?.setSelected(id)
+        refreshFitUI()
     }
 
     // MARK: - Slot Assignment
 
     private func assignApp(_ bundleID: String, toSlot slotID: Int) {
-        // Remove from any existing slot first
-        for (k, v) in slotAssignments where v == bundleID { slotAssignments.removeValue(forKey: k) }
+        guard restoreTask == nil else { return }
+        // An app may own several windows; Apply resolves a distinct one per slot.
         slotAssignments[slotID] = bundleID
+        selectedSavedID = nil
         // Update in-place so the spring animation plays on the live slot view
         let appInfo = appLibrary.app(bundleID: bundleID)
         canvasView?.dropApp(appInfo, intoSlot: slotID)
+        refreshFitUI()
     }
 
     // MARK: - Apply
 
     private func applyLayout() {
-        guard let template = templateByID(selectedTemplateID) else { return }
-        let screen = resolveScreen()
-        guard screen != .zero else {
-            Logger.log("layout apply aborted — no usable screen", subsystem: "layout")
-            dismiss()
-            return
-        }
-
-        var assignments = slotAssignments
-        if assignments.isEmpty {
-            assignments = LayoutAssignment.autoFill(template: template, windows: currentWindows)
-        }
-
-        var windows: [AXUIElement] = []
-        var frames: [CGRect] = []
-        var skipped = 0
-
-        if assignments.isEmpty {
-            // Last resort: tile whatever AX can see, trigger-first.
-            let visible = LayoutAssignment.orderForQuickApply(
-                windows: AXWindowOps.allVisible(),
-                trigger: triggerWindow
-            )
-            for (i, slot) in template.slots.enumerated() where i < visible.count {
-                let win = visible[i]
-                guard WindowEligibility.isTileableWindow(win, on: screen) else { skipped += 1; continue }
-                windows.append(win)
-                frames.append(LayoutAssignment.frameForSlot(slot, in: screen))
+        guard restoreTask == nil, let template = templateByID(selectedTemplateID) else { return }
+        let assignments = slotAssignments.isEmpty
+            ? LayoutAssignment.autoFill(template: template, windows: currentWindows) : slotAssignments
+        let savedID = selectedSavedID
+        let operationID = restoreOperation.begin()
+        canvasView?.setStatus("Opening apps and checking window sizes…", canApply: false)
+        restoreTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { if self.restoreOperation.finish(operationID) { self.restoreTask = nil } }
+            do {
+                let restorer = WorkspaceRestorer<AXUIElement>(windows: { self.windowsForBundle($0) }, launch: { id in
+                    try await WorkspaceApplicationLauncher.launch(bundleID: id)
+                })
+                try await restorer.restore(assignments: assignments) { resolved in
+                    guard self.restoreOperation.owns(operationID), !Task.isCancelled else { throw CancellationError() }
+                    let screen = self.resolveScreen()
+                    let ids = assignments.keys.sorted()
+                    let windows = ids.compactMap { resolved[$0] }
+                    guard let frames = self.fittedFrames(template: template, assignments: assignments, resolved: resolved),
+                          frames.count == windows.count else { return false }
+                    NotificationCenter.default.post(name: .relayLayoutApplied, object: nil)
+                    for window in windows { _ = AXWindowOps.unminimize(window) }
+                    return LayoutMotion.apply(windows: windows, frames: frames, duration: 0.24,
+                        animated: false, screenHeight: NSScreen.screens.first?.frame.height ?? 0, screen: screen)
+                }
+                guard self.restoreOperation.owns(operationID), !Task.isCancelled else { return }
+                self.history.recordApply(event: AppliedLayoutEvent(layoutTemplateID: template.id, workspacePresetID: nil,
+                    visibleWindowRoles: self.currentWindows.map { $0.role }, visibleAppBundleIDs: Array(assignments.values),
+                    screenAspectRatio: self.resolveScreen().width / max(1, self.resolveScreen().height), displayCount: NSScreen.screens.count))
+                if let savedID { self.history.touchSavedLayout(id: savedID) }
+                self.dismiss()
+            } catch is CancellationError {
+                // Closing the Library cancels a pending restore without later frame writes.
+            } catch {
+                guard self.restoreOperation.owns(operationID), !Task.isCancelled else { return }
+                self.canvasView?.setStatus(error.localizedDescription, canApply: true)
+                self.showWorkspaceError(error.localizedDescription)
             }
-        } else {
-            for slot in template.slots {
-                guard let bundleID = assignments[slot.id] else { skipped += 1; continue }
-                guard WindowMutabilityPolicy.decision(for: bundleID) == .allow else { skipped += 1; continue }
-                guard let win = axWindow(forBundleID: bundleID),
-                      WindowEligibility.isTileableWindow(win, on: screen)
-                else { skipped += 1; continue }
-                windows.append(win)
-                frames.append(LayoutAssignment.frameForSlot(slot, in: screen))
-            }
         }
-
-        let applied = windows.count
-        if applied > 0 {
-            let height = NSScreen.screens.first?.frame.height ?? 0
-            LayoutMotion.apply(
-                windows: windows,
-                frames: frames,
-                duration: 0.01,
-                animated: false,
-                screenHeight: height
-            )
-            NotificationCenter.default.post(name: .relayLayoutApplied, object: nil)
-        }
-
-        history.recordApply(event: AppliedLayoutEvent(
-            layoutTemplateID: selectedTemplateID,
-            workspacePresetID: nil,
-            visibleWindowRoles: currentWindows.map { $0.role },
-            visibleAppBundleIDs: currentWindows.compactMap { $0.bundleID },
-            screenAspectRatio: screen.width / max(screen.height, 1),
-            displayCount: NSScreen.screens.count
-        ))
-
-        Logger.log(
-            "layout applied template=\(template.id) applied=\(applied) skipped=\(skipped) screen=\(Int(screen.width))x\(Int(screen.height))",
-            subsystem: "layout"
-        )
-
-        dismiss()
     }
 
     // MARK: - Save
 
     private func promptSaveLayout() {
+        guard restoreTask == nil else { return }
         guard let template = templateByID(selectedTemplateID),
               let w = window else { return }
         let alert = NSAlert()
-        alert.messageText = "Save Layout"
-        alert.informativeText = "Name this layout to add it to your library."
+        alert.messageText = "Save Workspace"
+        alert.informativeText = "Save this layout and its assigned apps. Restoring opens missing apps; documents and browser tabs are not saved."
         let field = NSTextField(frame: CGRect(x: 0, y: 0, width: 260, height: 22))
         field.placeholderString = template.name
         alert.accessoryView = field
+        alert.window.initialFirstResponder = field
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")
         alert.beginSheetModal(for: w) { [weak self] response in
             guard response == .alertFirstButtonReturn, let self else { return }
             let name = field.stringValue.trimmingCharacters(in: .whitespaces)
-            self.history.saveSavedLayout(SavedLayout(
+            let assignments = self.slotAssignments.isEmpty
+                ? LayoutAssignment.autoFill(template: template, windows: self.currentWindows) : self.slotAssignments
+            guard !assignments.isEmpty else { self.showWorkspaceError("Assign at least one app before saving."); return }
+            let success = self.history.saveSavedLayout(SavedLayout(
                 name: name.isEmpty ? template.name : name,
                 templateID: self.selectedTemplateID,
-                slotBundleIDs: self.slotAssignments
+                slotBundleIDs: assignments
             ))
-            self.templateStrip?.reloadSaved(self.history.getSavedLayouts())
+            guard success else { self.showWorkspaceError("The workspace could not be saved. Check available disk space and try again."); return }
+            self.refreshFitUI()
         }
     }
 
     private func applySavedLayout(_ layout: SavedLayout) {
+        guard restoreTask == nil else { return }
+        selectedSavedID = layout.id
         selectedTemplateID = layout.templateID
         slotAssignments = layout.slotBundleIDs
         guard let template = templateByID(layout.templateID) else { return }
         canvasView?.switchTemplate(template, assignments: slotAssignments)
         templateStrip?.setSelected(layout.templateID)
-        history.touchSavedLayout(id: layout.id)
+        applyLayout()
     }
 
     // MARK: - Helpers
+
+    private func windowsForBundle(_ bundleID: String) -> [AXUIElement] {
+        guard WindowMutabilityPolicy.decision(for: bundleID) == .allow,
+              let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first else { return [] }
+        var ref: CFTypeRef?
+        AXUIElementCopyAttributeValue(AXUIElementCreateApplication(app.processIdentifier), kAXWindowsAttribute as CFString, &ref)
+        let discovered = (ref as? [AXUIElement] ?? []).filter { AXWindowOps.isStandardWindow($0) && AXWindowOps.frame($0) != nil }
+        // Captured identities retain the intended windows even after app activation / Stage Manager switches.
+        let captured = currentWindows.filter { $0.bundleID == bundleID }.map { $0.element }
+            .filter { window in discovered.contains { CFEqual($0, window) } }
+        return captured + discovered.filter { window in !captured.contains { CFEqual($0, window) } }
+    }
+
+    private func fittedFrames(template: LayoutTemplate, assignments: [Int: String],
+                              resolved: [Int: AXUIElement]? = nil) -> [CGRect]? {
+        let ids = assignments.keys.sorted()
+        var candidates = Dictionary(uniqueKeysWithValues: Set(assignments.values).map { ($0, windowsForBundle($0)) })
+        var windows: [AXUIElement] = []
+        for id in ids {
+            if let window = resolved?[id] { windows.append(window); continue }
+            guard let app = assignments[id], var list = candidates[app], !list.isEmpty else { return nil }
+            windows.append(list.removeFirst()); candidates[app] = list
+        }
+        return LayoutFitPolicy.frames(template: template, slotIDs: ids,
+            minimums: windows.map { AXWindowOps.minimumSize(for: $0) },
+            maximums: windows.map { AXWindowOps.maximumSize(for: $0) },
+            screen: resolveScreen(), gap: ReLaySettings.layoutPadding)
+    }
+
+    private func fittingTemplates() -> [LayoutTemplate] {
+        guard let items = selectedWindowItems() else { return [] }
+        let candidates = items.isEmpty ? currentWindows : items
+        guard !candidates.isEmpty else { return [] }
+        return LayoutTemplate.all.filter { template in
+            guard template.slots.count >= candidates.count else { return false }
+            let assignments = LayoutAssignment.autoFill(template: template, windows: candidates)
+            return assignments.count == candidates.count && fittedFrames(template: template, assignments: assignments) != nil
+        }
+    }
+
+    private func selectedWindowItems() -> [LayoutWindowItem]? {
+        guard let resolved = WorkspaceSelection.resolve(assignments: slotAssignments, windows: windowsForBundle) else { return nil }
+        return LayoutAssignment.selectedItems(assignments: slotAssignments, resolved: resolved, captured: currentWindows) { slot, bundleID, window in
+            let name = self.appLibrary.app(bundleID: bundleID)?.name
+            return LayoutWindowItem(id: "selected-\(slot)", element: window, title: "Window", appName: name,
+                bundleID: bundleID, appIcon: nil, role: WindowRoleClassifier.classify(appName: name, windowTitle: "Window"))
+        }
+    }
+
+    private func shortages(_ assignments: [Int: String]) -> [String: Int] {
+        WorkspaceSelection.shortages(assignments: assignments, available: Dictionary(uniqueKeysWithValues:
+            Set(assignments.values).map { ($0, windowsForBundle($0).count) }))
+    }
+
+    private func offeredWorkspaces() -> [SavedLayout] {
+        history.getSavedLayouts().filter { saved in
+            guard let template = templateByID(saved.templateID) else { return false }
+            let counts = Dictionary(uniqueKeysWithValues: Set(saved.slotBundleIDs.values).map { ($0, windowsForBundle($0).count) })
+            return WorkspaceSelection.offer(assignments: saved.slotBundleIDs, available: counts,
+                fits: fittedFrames(template: template, assignments: saved.slotBundleIDs) != nil).isOffered
+        }
+    }
+
+    private func refreshFitUI() {
+        guard restoreTask == nil, let template = templateByID(selectedTemplateID) else { return }
+        availableTemplates = fittingTemplates()
+        templateStrip?.reloadTemplates(availableTemplates)
+        let saved = offeredWorkspaces()
+        templateStrip?.reloadSaved(saved, unverified: Set(saved.filter { !shortages($0.slotBundleIDs).isEmpty }.map { $0.id }))
+        if let frames = fittedFrames(template: template, assignments: slotAssignments) {
+            var preview = template
+            if !frames.isEmpty {
+                let screen = resolveScreen()
+                let mapped = Dictionary(uniqueKeysWithValues: zip(slotAssignments.keys.sorted(), frames))
+                preview = LayoutTemplate(id: template.id, name: template.name, isSuggested: template.isSuggested,
+                    slots: template.slots.map { slot in
+                        guard let frame = mapped[slot.id] else { return slot }
+                        return LayoutTemplate.Slot(id: slot.id, rect: CGRect(x: (frame.minX - screen.minX) / screen.width,
+                            y: (frame.minY - screen.minY) / screen.height, width: frame.width / screen.width,
+                            height: frame.height / screen.height), preferredRoles: slot.preferredRoles)
+                    }, scoringHints: template.scoringHints)
+            }
+            canvasView?.switchTemplate(preview, assignments: slotAssignments)
+            canvasView?.showOccupiedPreview(slotIDs: Set(slotAssignments.keys))
+            canvasView?.setStatus("Fits the display and selected app size limits", canApply: true)
+        } else {
+            let missing = !shortages(slotAssignments).isEmpty
+            canvasView?.setStatus(missing ? "More app windows are needed. Open them or restore to launch missing apps." : "This arrangement cannot fit. Choose another layout or change the apps.",
+                                  canApply: missing, applyTitle: missing ? "Check & Restore" : "Cannot Fit")
+        }
+    }
+
+    private func showWorkspaceError(_ message: String) {
+        guard let window else { return }
+        let alert = NSAlert(); alert.messageText = "Workspace not restored"; alert.informativeText = message
+        alert.addButton(withTitle: "OK"); alert.beginSheetModal(for: window)
+    }
 
     private func dockApps() -> [AppInfo] {
         let running = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleIdentifier })
@@ -444,12 +553,16 @@ public final class LayoutLibrary: NSWindowController {
 
     private func makeWindowItems(triggerWindow: AXUIElement?) -> [LayoutWindowItem] {
         var items: [LayoutWindowItem] = []
+        let order = WindowServerList.onScreenOrder()
         for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
             let axApp = AXUIElementCreateApplication(app.processIdentifier)
             var ref: CFTypeRef?
             guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &ref) == .success,
                   let windows = ref as? [AXUIElement] else { continue }
-            for win in windows where AXWindowOps.isStandardWindow(win) {
+            for (index, win) in windows.enumerated() where AXWindowOps.isStandardWindow(win) {
+                guard let frame = AXWindowOps.frame(win),
+                      WindowServerList.zOrder(of: frame, pid: app.processIdentifier, in: order, tolerance: 24) != nil
+                else { continue }
                 let title = AXWindowOps.title(win)
                 let role  = WindowRoleClassifier.classify(appName: app.localizedName, windowTitle: title)
                 var isActive = false
@@ -459,7 +572,7 @@ public final class LayoutLibrary: NSWindowController {
                     isActive = twPID == wPID
                 } else { isActive = app == NSWorkspace.shared.frontmostApplication }
                 var item = LayoutWindowItem(
-                    id: "\(app.processIdentifier)-\(title)", element: win, title: title,
+                    id: "\(app.processIdentifier)-\(index)", element: win, title: title,
                     appName: app.localizedName, bundleID: app.bundleIdentifier,
                     appIcon: app.icon, role: role
                 )
@@ -481,7 +594,7 @@ public final class LayoutLibrary: NSWindowController {
         return WindowRuntime.mainUsableScreen()
     }
 
-    private func applyFrames(template: LayoutTemplate, windows: [AXUIElement], screen: CGRect) {
+    @discardableResult private func applyFrames(template: LayoutTemplate, windows: [AXUIElement], screen: CGRect) -> Bool {
         var movable: [AXUIElement] = []
         var frames: [CGRect] = []
         var skipped = 0
@@ -492,19 +605,32 @@ public final class LayoutLibrary: NSWindowController {
             movable.append(win)
             frames.append(LayoutAssignment.frameForSlot(slot, in: screen))
         }
-        let applied = movable.count
+        guard let fitted = LayoutFitPolicy.frames(template: template,
+            slotIDs: Array(template.slots.prefix(movable.count)).map { $0.id },
+            minimums: movable.map { AXWindowOps.minimumSize(for: $0) }, maximums: movable.map { AXWindowOps.maximumSize(for: $0) },
+            screen: screen, gap: ReLaySettings.layoutPadding) else { return false }
+        frames = fitted
+        var applied = movable.count
         if applied > 0 {
             let height = NSScreen.screens.first?.frame.height ?? 0
-            LayoutMotion.apply(
+            let success = LayoutMotion.apply(
                 windows: movable,
                 frames: frames,
                 duration: 0.01,
                 animated: false,
-                screenHeight: height
+                screenHeight: height,
+                plan: .spatial(frames),
+                screen: screen
             )
-            NotificationCenter.default.post(name: .relayLayoutApplied, object: nil)
+            if success {
+                NotificationCenter.default.post(name: .relayLayoutApplied, object: nil)
+            } else {
+                skipped += applied
+                applied = 0
+            }
         }
         Logger.log("quickApply template=\(template.id) applied=\(applied) skipped=\(skipped)", subsystem: "layout")
+        return applied > 0
     }
 
 }
@@ -517,6 +643,7 @@ final class LayoutTemplateStrip: NSView {
     private var selectedID: String
     private var templates: [LayoutTemplate]
     private var savedLayouts: [SavedLayout]
+    private var unverifiedSavedIDs: Set<UUID>
     private var cardViews: [LayoutTemplateCard] = []
     private var scrollView: NSScrollView!
     private var stackView: NSStackView!
@@ -524,11 +651,13 @@ final class LayoutTemplateStrip: NSView {
     init(frame: CGRect,
          templates: [LayoutTemplate],
          savedLayouts: [SavedLayout],
+         unverifiedSavedIDs: Set<UUID> = [],
          selectedID: String,
          onSelect: @escaping (String) -> Void,
          onApplySaved: @escaping (SavedLayout) -> Void) {
         self.templates    = templates
         self.savedLayouts = savedLayouts
+        self.unverifiedSavedIDs = unverifiedSavedIDs
         self.selectedID   = selectedID
         self.onSelect     = onSelect
         self.onApplySaved = onApplySaved
@@ -565,7 +694,7 @@ final class LayoutTemplateStrip: NSView {
 
             for saved in savedLayouts {
                 let template = LayoutTemplate.all.first(where: { $0.id == saved.templateID })
-                addCard(templateID: saved.templateID, name: saved.name, template: template, saved: saved)
+                addCard(templateID: saved.templateID, name: saved.name + (unverifiedSavedIDs.contains(saved.id) ? " · Check fit" : ""), template: template, saved: saved)
             }
         }
 
@@ -592,6 +721,11 @@ final class LayoutTemplateStrip: NSView {
                 if let saved { self?.onApplySaved(saved) } else { self?.onSelect(templateID) }
             }
         )
+        card.setAccessibilityElement(true)
+        card.setAccessibilityRole(.button)
+        card.setAccessibilityLabel(saved.map { "Restore workspace \($0.name)" } ?? "Layout \(name)")
+        card.toolTip = saved.map { unverifiedSavedIDs.contains($0.id)
+            ? "Open missing apps and check all window sizes before restoring" : "Restore this workspace; current app windows fit" } ?? "Use this layout"
         stackView.addArrangedSubview(card)
         cardViews.append(card)
     }
@@ -601,8 +735,14 @@ final class LayoutTemplateStrip: NSView {
         for card in cardViews { card.setSelected(card.templateID == id) }
     }
 
-    func reloadSaved(_ saved: [SavedLayout]) {
+    func reloadSaved(_ saved: [SavedLayout], unverified: Set<UUID> = []) {
         savedLayouts = saved
+        unverifiedSavedIDs = unverified
+        build()
+    }
+
+    func reloadTemplates(_ templates: [LayoutTemplate]) {
+        self.templates = templates
         build()
     }
 }
@@ -732,6 +872,9 @@ final class LayoutTemplateCard: NSView {
 // MARK: - LibraryCanvasView
 
 final class LibraryCanvasView: NSView {
+    private var previewOccupied: Set<Int>?
+    private var applyButton: NSButton?
+    private var statusLabel: NSTextField?
     private var template: LayoutTemplate
     private var assignments: [Int: String]
     private let appLibrary: AppLibraryStore
@@ -770,6 +913,7 @@ final class LibraryCanvasView: NSView {
         addSubview(nameLabel)
 
         let hint = NSTextField(labelWithString: "Drag apps from the shelf below into slots")
+        statusLabel = hint
         hint.font = .systemFont(ofSize: 11.5)
         hint.textColor = .tertiaryLabelColor
         hint.translatesAutoresizingMaskIntoConstraints = false
@@ -784,7 +928,7 @@ final class LibraryCanvasView: NSView {
 
         let applyBtn = makeApplyButton()
         addSubview(applyBtn)
-        let saveBtn = NSButton(title: "Save…", target: self, action: #selector(saveTapped))
+        let saveBtn = NSButton(title: "Save Workspace…", target: self, action: #selector(saveTapped))
         saveBtn.bezelStyle = .roundRect
         saveBtn.translatesAutoresizingMaskIntoConstraints = false
         addSubview(saveBtn)
@@ -817,6 +961,7 @@ final class LibraryCanvasView: NSView {
 
     private func makeApplyButton() -> NSButton {
         let btn = NSButton(title: "Apply Layout", target: self, action: #selector(applyTapped))
+        applyButton = btn
         btn.bezelStyle = .roundRect
         btn.wantsLayer = true
         btn.layer?.backgroundColor = NSColor.controlAccentColor.cgColor
@@ -836,32 +981,59 @@ final class LibraryCanvasView: NSView {
             return
         }
         let pad: CGFloat = 16
-        let inner = CGRect(x: pad, y: pad, width: aw - pad * 2, height: ah - pad * 2)
+        let vacancies = template.slots.filter { previewOccupied != nil && !previewOccupied!.contains($0.id) }
+        let shelf: CGFloat = vacancies.isEmpty ? 0 : 64
+        let inner = CGRect(x: pad, y: pad + shelf, width: aw - pad * 2, height: max(1, ah - pad * 2 - shelf))
         for slot in template.slots {
-            let f = CGRect(
+            var f = CGRect(
                 x: inner.minX + slot.rect.minX * inner.width,
-                y: inner.minY + slot.rect.minY * inner.height,
+                y: inner.maxY - slot.rect.maxY * inner.height,
                 width: slot.rect.width * inner.width,
                 height: slot.rect.height * inner.height
             ).insetBy(dx: 5, dy: 5)
+            if let index = vacancies.firstIndex(where: { $0.id == slot.id }) {
+                let width = min(128, (aw - pad * 2) / CGFloat(max(1, vacancies.count)) - 8)
+                f = CGRect(x: pad + CGFloat(index) * (width + 8), y: 24, width: width, height: 36)
+            }
             let appInfo = assignments[slot.id].flatMap { appLibrary.app(bundleID: $0) }
             let sv = LibrarySlotView(frame: f, slotID: slot.id, appInfo: appInfo) { [weak self] bid in
                 self?.onDrop(slot.id, bid)
             }
             canvasArea.addSubview(sv)
+            sv.toolTip = vacancies.contains(where: { $0.id == slot.id }) ? "Add an app; empty slots reserve no space" : appInfo?.name
             slotViews[slot.id] = sv
+        }
+        if !vacancies.isEmpty {
+            let label = NSTextField(labelWithString: "Add apps — empty slots reserve no space")
+            label.font = .systemFont(ofSize: 10); label.textColor = .secondaryLabelColor
+            label.frame = CGRect(x: pad, y: 5, width: aw - pad * 2, height: 14)
+            canvasArea.addSubview(label)
         }
     }
 
     func switchTemplate(_ template: LayoutTemplate, assignments: [Int: String] = [:]) {
         self.template = template
         self.assignments = assignments
+        previewOccupied = nil
         buildCanvas()
     }
 
     func dropApp(_ appInfo: AppInfo?, intoSlot slotID: Int) {
         guard let sv = slotViews[slotID] else { return }
         sv.assignApp(appInfo)
+    }
+
+    func setStatus(_ message: String, canApply: Bool, applyTitle: String = "Apply Layout") {
+        statusLabel?.stringValue = message
+        statusLabel?.toolTip = message
+        applyButton?.isEnabled = canApply
+        applyButton?.title = applyTitle
+    }
+
+    func showOccupiedPreview(slotIDs: Set<Int>) {
+        previewOccupied = slotIDs
+        canvasArea.subviews.forEach { $0.removeFromSuperview() }
+        buildSlots()
     }
 
     @objc private func applyTapped() { onApply() }

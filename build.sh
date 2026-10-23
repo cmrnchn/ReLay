@@ -65,15 +65,30 @@ SIGNING_IDENTITY=""
 if [ -n "${SIGNING_IDENTITY_OVERRIDE:-}" ]; then
     SIGNING_IDENTITY="$SIGNING_IDENTITY_OVERRIDE"
 else
-    SIGNING_IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null | head -1 | awk -F'"' '{print $2}' | head -1)
+    # Keep the installed app's identity. Picking the first keychain certificate
+    # can change the designated requirement and invalidate the existing AX grant.
+    if [ -d /Applications/ReLay.app ]; then
+        SIGNING_IDENTITY=$(codesign -dvv /Applications/ReLay.app 2>&1 | sed -n 's/^Authority=//p' | head -1)
+    else
+        SIGNING_IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/"/ {print $2; exit}')
+    fi
 fi
 
 if [ -z "$SIGNING_IDENTITY" ]; then
-    echo "Using ad-hoc signing (permission state may not persist across rebuilds)"
-    codesign -f -s - "${APP_BUNDLE}" 2>&1 | grep -v "code has no resources" || true
-else
-    echo "Using identity: $SIGNING_IDENTITY"
-    codesign -f -s "${SIGNING_IDENTITY}" "${APP_BUNDLE}" 2>&1 | grep -v "code has no resources" || true
+    echo "No stable signing identity available. Refusing an ad-hoc build that could lose Accessibility trust." >&2
+    exit 1
+fi
+echo "Using identity: $SIGNING_IDENTITY"
+codesign -f -s "${SIGNING_IDENTITY}" "${APP_BUNDLE}"
+codesign --verify --strict --verbose=2 "${APP_BUNDLE}"
+
+if [ -d /Applications/ReLay.app ]; then
+    REQUIREMENT=$(codesign -dr - /Applications/ReLay.app 2>&1 | sed -n 's/^designated => //p')
+    if [ -z "$REQUIREMENT" ]; then
+        echo "Cannot read installed signing requirement; refusing replacement." >&2
+        exit 1
+    fi
+    codesign --verify --strict -R "=$REQUIREMENT" "${APP_BUNDLE}"
 fi
 
 echo ""
@@ -102,12 +117,8 @@ if [ "$INSTALL" -eq 1 ]; then
 
     echo "Copying ${APP_BUNDLE} → ${DEST}"
     ditto "${APP_BUNDLE}" "${DEST}"
-    # Re-sign the installed copy so Gatekeeper/Launch Services see a coherent bundle
-    if [ -z "$SIGNING_IDENTITY" ]; then
-        codesign -f -s - "${DEST}" 2>&1 | grep -v "code has no resources" || true
-    else
-        codesign -f -s "${SIGNING_IDENTITY}" "${DEST}" 2>&1 | grep -v "code has no resources" || true
-    fi
+    # Preserve the verified signature byte-for-byte; do not re-sign on install.
+    codesign --verify --strict --verbose=2 "${DEST}"
     /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "${DEST}" 2>/dev/null || true
     touch "${DEST}"
     echo "Installed:"

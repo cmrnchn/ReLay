@@ -49,7 +49,7 @@ final class LayoutAssignmentTests: XCTestCase {
     func testFrameForSlotMapsNormalizedRect() {
         let slot = LayoutTemplate.Slot(id: 0, rect: CGRect(x: 0.0, y: 0.0, width: 0.5, height: 1.0))
         let screen = CGRect(x: 100, y: 50, width: 1000, height: 800)
-        let frame = LayoutAssignment.frameForSlot(slot, in: screen)
+        let frame = LayoutAssignment.frameForSlot(slot, in: screen, gap: 0)
 
         XCTAssertEqual(frame.origin.x, 100, accuracy: 0.001)
         XCTAssertEqual(frame.origin.y, 50, accuracy: 0.001)
@@ -63,6 +63,40 @@ final class LayoutAssignmentTests: XCTestCase {
         let ordered = LayoutAssignment.orderForQuickApply(windows: [a, b], trigger: b)
         XCTAssertTrue(CFEqual(ordered[0], b))
         XCTAssertTrue(CFEqual(ordered[1], a))
+    }
+
+    func testGridAssignsFourWindowsIncludingTwoFromSameApp() {
+        let template = LayoutTemplate.all.first { $0.id == "grid4" }!
+        let windows = [
+            mockItem(id: "chrome-1", app: "Chrome", title: "One", role: .browser, bundleID: "com.google.Chrome"),
+            mockItem(id: "finder", app: "Finder", title: "Files", role: .other, bundleID: "com.apple.finder"),
+            mockItem(id: "chrome-2", app: "Chrome", title: "Two", role: .browser, bundleID: "com.google.Chrome"),
+            mockItem(id: "chat", app: "Chat", title: "Chat", role: .other, bundleID: "app.chat")
+        ]
+        let assignments = LayoutAssignment.autoFill(template: template, windows: windows)
+        XCTAssertEqual(assignments.count, 4)
+        XCTAssertEqual(assignments.values.filter { $0 == "com.google.Chrome" }.count, 2)
+        let resolved = LayoutAssignment.assignedWindows(assignments: assignments, windows: windows)
+        XCTAssertEqual(resolved.count, 4)
+        XCTAssertEqual(Set(resolved.values.map(\.id)), Set(windows.map(\.id)))
+    }
+
+    func testGridCanAssignFourWindowsFromOneAppWithIdenticalTitles() {
+        let template = LayoutTemplate.all.first { $0.id == "grid4" }!
+        let windows = (0..<4).map {
+            mockItem(id: "window-\($0)", app: "Chrome", title: "New Tab", role: .browser, bundleID: "com.google.Chrome")
+        }
+        let assignments = LayoutAssignment.autoFill(template: template, windows: windows)
+        let resolved = LayoutAssignment.assignedWindows(assignments: assignments, windows: windows)
+        XCTAssertEqual(resolved.count, 4)
+        XCTAssertEqual(Set(resolved.values.map(\.id)).count, 4)
+    }
+
+    func testPaddedSlotGeometryIsExplicitAndIndependentOfPreferences() {
+        let slot = LayoutTemplate.Slot(id: 0, rect: CGRect(x: 0, y: 0, width: 0.5, height: 0.5))
+        let screen = CGRect(x: 100, y: 50, width: 1000, height: 800)
+        XCTAssertEqual(LayoutAssignment.frameForSlot(slot, in: screen, gap: 8),
+                       CGRect(x: 104, y: 54, width: 492, height: 392))
     }
 
     private func mockItem(

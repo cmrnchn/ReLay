@@ -22,6 +22,8 @@ enum AutoLayoutEngine {
     ) -> [CGRect]? {
         guard !screen.isEmpty else { return nil }
         switch count {
+        case 1:
+            return [LayoutFrameResolver.frame(for: .fullscreen, in: screen, gap: gap)]
         case 2:
             return [
                 LayoutFrameResolver.frame(for: .leftHalf, in: screen, gap: gap),
@@ -38,6 +40,39 @@ enum AutoLayoutEngine {
         default:
             return nil
         }
+    }
+
+    /// Slot -> input index, independent of focus/z-order. At most 24 candidates.
+    /// Keep existing windows close to their original positions; newcomers take
+    /// the remaining space rather than displacing established neighbours.
+    static func spatialOrder(current: [CGRect], targets: [CGRect], newcomers: Set<Int>) -> [Int] {
+        guard current.count == targets.count, !current.isEmpty else { return [] }
+        var best = Array(current.indices), bestCost = CGFloat.greatestFiniteMagnitude
+        let width = max(1, targets.map(\.maxX).max()! - targets.map(\.minX).min()!)
+        let height = max(1, targets.map(\.maxY).max()! - targets.map(\.minY).min()!)
+        func visit(_ order: [Int], _ remaining: [Int]) {
+            if !remaining.isEmpty {
+                for index in remaining { visit(order + [index], remaining.filter { $0 != index }) }
+                return
+            }
+            var cost: CGFloat = 0
+            for (slot, index) in order.enumerated() {
+                let dx = (current[index].midX - targets[slot].midX) / width
+                let dy = (current[index].midY - targets[slot].midY) / height
+                cost += (dx * dx + dy * dy) * (newcomers.contains(index) ? 0.01 : 1)
+                for otherSlot in 0..<slot {
+                    let other = order[otherSlot]
+                    guard !newcomers.contains(index), !newcomers.contains(other) else { continue }
+                    let oldX = current[index].midX - current[other].midX
+                    let oldY = current[index].midY - current[other].midY
+                    if abs(oldX) > 40 && oldX * (targets[slot].midX - targets[otherSlot].midX) < 0 { cost += 10 }
+                    if abs(oldY) > 40 && oldY * (targets[slot].midY - targets[otherSlot].midY) < 0 { cost += 10 }
+                }
+            }
+            if cost < bestCost { bestCost = cost; best = order }
+        }
+        visit([], Array(current.indices))
+        return best
     }
 
     /// Which window gets which slot: frontmost (newest) lands in the last slot.

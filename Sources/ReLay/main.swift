@@ -33,7 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NotificationCenter.default.addObserver(forName: ReLaySettings.interceptionToggled, object: nil, queue: .main) { [weak self] note in
             let enabled = note.userInfo?["enabled"] as? Bool ?? true
             if enabled { self?.startRuntime() } else { self?.runtime.stop() }
-            self?.updateMenuBarIcon(permitted: true)
+            if !enabled { self?.updateMenuBarIcon(permitted: AccessibilityBootstrap.isGranted()) }
         }
 
         Logger.log("runtime active", subsystem: "startup")
@@ -66,7 +66,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func checkAccessibilityAndStart() {
-        if AccessibilityBootstrap.isGranted() {
+        let trusted = AccessibilityBootstrap.isGranted()
+        Logger.log("Accessibility trusted=\(trusted) bundle=\(Bundle.main.bundleIdentifier ?? "unknown") path=\(Bundle.main.bundlePath)", subsystem: "startup")
+        if trusted {
             updateMenuBarIcon(permitted: true)
             startRuntimeIfInterceptionEnabled()
             return
@@ -95,8 +97,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         do {
             Logger.log("starting window runtime", subsystem: "startup")
             try self.runtime.start()
+            updateMenuBarIcon(permitted: true)
             Logger.log("window runtime started", subsystem: "startup")
         } catch {
+            updateMenuBarIcon(permitted: false)
             Logger.log("failed to start window runtime: \(error)", subsystem: "startup")
         }
     }
@@ -141,7 +145,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let menu = NSMenu()
         menu.addItem(menuItem(title: "Open Layout Library", action: #selector(openExpose), keyEquivalent: " "))
-        menu.addItem(menuItem(title: "Save Current Layout…", action: #selector(saveCurrentLayout), keyEquivalent: "s"))
+        menu.addItem(menuItem(title: "Save Workspace…", action: #selector(saveCurrentLayout), keyEquivalent: "s"))
         menu.addItem(menuItem(title: "Preferences…", action: #selector(openPreferences), keyEquivalent: ","))
         menu.addItem(NSMenuItem.separator())
         menu.addItem(menuItem(title: "Grant Accessibility…", action: #selector(openAccessibilitySettings), keyEquivalent: ""))

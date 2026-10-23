@@ -8,10 +8,9 @@ import ApplicationServices
 // Menu-bar dropdowns, floating panels, and popups are filtered out via
 // WindowEligibility so they never inflate the tile count or get resized.
 //
-// Deliberately does NOT expand to fullscreen when a window disappears —
-// CGWindowList flickers constantly (overlays, Spaces, Stage Manager), and
-// that path was randomly blowing windows up to fill-screen. Solo expand
-// stays on the explicit minimize gesture in WindowRuntime.
+// Reflow after confirmed closure/minimize, never merely because CG hides a
+// window during a Stage Manager/Space transition. Spatial assignment preserves
+// the surviving windows' relative positions, independently of focus order.
 //
 // Only windows on the *same* usable screen as the newcomer are counted, so a
 // second display does not inflate the tile count.
@@ -20,11 +19,23 @@ final class AutoLayoutWatcher {
 
     typealias ApplyHandler = (_ windows: [AXUIElement], _ frames: [CGRect], _ screen: CGRect) -> Void
 
+    // Injectable reads let tests reproduce delayed AX registration without moving real windows.
+    var snapshotProvider: (() -> [Entry])?
+    var eligibilityProvider: ((Entry) -> Bool)?
+    var resolutionProvider: (([Entry], CGRect) -> Resolution)?
+    var screenProvider: ((CGRect) -> CGRect)?
+    var liveWindowCountProvider: ((pid_t) -> Int?)?
+
     private var timer: Timer?
     private var knownWindowIDs: Set<CGWindowID> = []
+    private var knownEntries: [Entry] = []
+    private var seenWindowIDs: Set<CGWindowID> = []
+    private var reflowOnReturnIDs: Set<CGWindowID> = []
+    private var pendingRemoved: [Entry] = []
     private var isPrimed = false
     private var onApply: ApplyHandler?
     private var suspendedUntil: Date = .distantPast
+    private var discardNewWindowsDuringSuspension = false
 
     /// Candidate new window IDs waiting to prove they are stable.
     private var pendingAdded: Set<CGWindowID> = []
@@ -43,7 +54,11 @@ final class AutoLayoutWatcher {
         // onSolo kept in the signature for call-site compatibility; unused.
         _ = onSolo
         self.onApply = onApply
-        knownWindowIDs = currentWindowIDs()
+        knownEntries = currentEntries()
+        knownWindowIDs = Set(knownEntries.map(\.id))
+        seenWindowIDs = knownWindowIDs
+        reflowOnReturnIDs = []
+        pendingRemoved = []
         pendingAdded = []
         pendingAddedSince = nil
         isPrimed = true
@@ -61,6 +76,10 @@ final class AutoLayoutWatcher {
         onApply = nil
         isPrimed = false
         knownWindowIDs = []
+        knownEntries = []
+        seenWindowIDs = []
+        reflowOnReturnIDs = []
+        pendingRemoved = []
         pendingAdded = []
         pendingAddedSince = nil
     }
@@ -69,26 +88,34 @@ final class AutoLayoutWatcher {
         suspend(for: cooldown)
     }
 
-    func suspend(for duration: TimeInterval) {
+    func suspend(for duration: TimeInterval, discardNewWindows: Bool = false) {
+        discardNewWindowsDuringSuspension = discardNewWindows
         suspendedUntil = Date().addingTimeInterval(duration)
         pendingAdded = []
+        pendingRemoved = []
         pendingAddedSince = nil
     }
 
     // MARK: - Poll
 
-    private func tick() {
+    func tick(at now: Date = Date()) {
         guard isPrimed else { return }
 
         let snapshot = currentEntries()
         let ids = Set(snapshot.map(\.id))
         let added = ids.subtracting(knownWindowIDs)
         let removed = knownWindowIDs.subtracting(ids)
+        let previous = knownEntries
+        defer { knownEntries = snapshot; seenWindowIDs.formUnion(ids) }
+        if now < suspendedUntil && discardNewWindowsDuringSuspension {
+            knownWindowIDs = ids
+            return
+        }
 
         // Drop pending candidates that vanished; accept ones that stayed.
         if !pendingAdded.isEmpty {
             pendingAdded = pendingAdded.intersection(ids)
-            if pendingAdded.isEmpty {
+            if pendingAdded.isEmpty && pendingRemoved.isEmpty {
                 pendingAddedSince = nil
             }
         }
@@ -97,79 +124,156 @@ final class AutoLayoutWatcher {
             // Only care about added IDs that look like real tileable windows.
             let realAdds = Set(
                 snapshot
-                    .filter { added.contains($0.id) && isTileableCG($0) }
+                    .filter { added.contains($0.id)
+                        && (!seenWindowIDs.contains($0.id) || reflowOnReturnIDs.contains($0.id))
+                        && isTileableCG($0) }
                     .map(\.id)
             )
             if !realAdds.isEmpty {
-                if pendingAdded.isEmpty {
-                    pendingAddedSince = Date()
-                }
+                pendingAddedSince = now
                 pendingAdded.formUnion(realAdds)
             }
         }
 
-        // Forget removed IDs so a later reappearance is treated as new — but
-        // never auto-expand on removal (that was the random-resize bug).
-        knownWindowIDs = ids
-        _ = removed
+        // Entire groups leaving/reappearing are Stage/Space changes, not new
+        // layouts. Only close gaps when at least one old window survives.
+        if !removed.isEmpty && ids.isDisjoint(with: knownWindowIDs) {
+            pendingAdded = []
+            pendingRemoved = []
+            pendingAddedSince = nil
+        } else if !removed.isEmpty {
+            let realRemovals = previous.filter { removed.contains($0.id) && isTileableCG($0) }
+            if !realRemovals.isEmpty {
+                pendingRemoved.append(contentsOf: realRemovals)
+                pendingAddedSince = now
+            }
+        }
+        pendingRemoved.removeAll { ids.contains($0.id) }
 
-        guard Date() >= suspendedUntil else { return }
+        // Remember membership separately from z-order. Focus alone is not a layout event.
+        knownWindowIDs = ids
+
+        if pendingAddedSince != nil, snapshot.contains(where: { current in
+            guard let old = previous.first(where: { $0.id == current.id }) else { return false }
+            return !WindowServerList.framesMatch(old.axBounds, current.axBounds, tolerance: 12)
+        }) {
+            pendingAddedSince = now
+        }
+
+        guard now >= suspendedUntil else { return }
 
         guard let since = pendingAddedSince,
-              Date().timeIntervalSince(since) >= settleDelay,
-              !pendingAdded.isEmpty
+              now.timeIntervalSince(since) >= settleDelay,
+              !pendingAdded.isEmpty || !pendingRemoved.isEmpty
         else { return }
 
-        // Consume the pending set whether or not we tile, so a failed match
-        // does not retry every tick forever.
-        let pending = pendingAdded
-        pendingAdded = []
-        pendingAddedSince = nil
+        // Hidden Stage Manager windows still exist in AX. Do not expand their
+        // neighbours just because the window server stopped displaying them.
+        let confirmedRemovals = pendingRemoved.filter { entry in
+            guard let count = liveWindowCount(entry.pid) else { return false }
+            let remaining = snapshot.filter { $0.pid == entry.pid }.count
+            return count <= remaining
+        }
+        // Record only individually verified removals, even when the survivors
+        // already occupy their destination and no AX write will be necessary.
+        reflowOnReturnIDs.formUnion(confirmedRemovals.map(\.id))
+        if pendingAdded.isEmpty && !pendingRemoved.isEmpty {
+            guard !confirmedRemovals.isEmpty else {
+                if now.timeIntervalSince(since) >= 2.5 {
+                    pendingRemoved = []; pendingAddedSince = nil
+                }
+                return
+            }
+            pendingRemoved = confirmedRemovals
+        }
 
-        tryTile(snapshot, requiringNewIDs: pending)
+        // CG can report a restored window before AX exposes its handle. Keep
+        // the event pending until every candidate resolves, but bound retries.
+        let complete = tryTile(snapshot, requiringNewIDs: pendingAdded)
+        if complete || now.timeIntervalSince(since) >= 2.5 {
+            if !complete { Logger.log("auto-layout abandoned — AX windows not ready", subsystem: "layout") }
+            pendingAdded = []
+            pendingRemoved = []
+            pendingAddedSince = nil
+        }
     }
 
-    private func tryTile(_ snapshot: [Entry], requiringNewIDs newIDs: Set<CGWindowID>) {
-        // Anchor the screen to a newly appeared window so we only retile that display.
-        guard let newcomer = snapshot.first(where: { newIDs.contains($0.id) && isTileableCG($0) })
-                ?? snapshot.first(where: { newIDs.contains($0.id) })
-        else { return }
+    private func liveWindowCount(_ pid: pid_t) -> Int? {
+        if let liveWindowCountProvider { return liveWindowCountProvider(pid) }
+        guard NSRunningApplication(processIdentifier: pid) != nil else { return 0 }
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid),
+            kAXWindowsAttribute as CFString, &value) == .success,
+            let windows = value as? [AXUIElement] else { return nil }
+        return windows.filter(AXWindowOps.isStandardWindow).count
+    }
 
-        let screen = WindowRuntime.usableScreen(containing: newcomer.axBounds)
-        guard screen != .zero else { return }
+    private func tryTile(_ snapshot: [Entry], requiringNewIDs newIDs: Set<CGWindowID>) -> Bool {
+        // Anchor the screen to a newly appeared window so we only retile that display.
+        let removedScreen = pendingRemoved.first.map {
+            screenProvider?($0.axBounds) ?? WindowRuntime.usableScreen(containing: $0.axBounds)
+        }
+        guard let newcomer = snapshot.first(where: { newIDs.contains($0.id) && isTileableCG($0) })
+                ?? (newIDs.isEmpty ? snapshot.first(where: { entry in
+                    guard isTileableCG(entry) else { return false }
+                    let candidateScreen = screenProvider?(entry.axBounds) ?? WindowRuntime.usableScreen(containing: entry.axBounds)
+                    return candidateScreen == removedScreen
+                }) : nil)
+        else { return true }
+
+        let screen = screenProvider?(newcomer.axBounds) ?? WindowRuntime.usableScreen(containing: newcomer.axBounds)
+        guard screen != .zero else { return true }
 
         // Resolve AX and drop popups / accessory apps / non-resizable floaters.
-        let resolved = resolveTileable(from: snapshot, on: screen)
-        guard (2...AutoLayoutEngine.maxTileCount).contains(resolved.count) else { return }
+        let resolution = resolutionProvider?(snapshot, screen) ?? resolveTileable(from: snapshot, on: screen)
+        guard resolution.unresolvedIDs.isEmpty else { return false }
+        let resolved = resolution.windows.sorted { $0.entry.id < $1.entry.id }
+        guard (1...AutoLayoutEngine.maxTileCount).contains(resolved.count) else { return true }
 
         // At least one settled new ID must still be among the tileable set.
         let resolvedIDs = Set(resolved.map(\.entry.id))
-        guard !newIDs.isDisjoint(with: resolvedIDs) else {
+        guard newIDs.isEmpty || !newIDs.isDisjoint(with: resolvedIDs) else {
             Logger.log("auto-layout skip — newcomer not tileable", subsystem: "layout")
-            return
+            return true
         }
 
         let gap = ReLaySettings.layoutPadding
-        guard let frames = AutoLayoutEngine.frames(for: resolved.count, in: screen, gap: gap),
+        let currentFrames = resolved.map { $0.entry.axBounds }
+        let established = resolved.filter { !newIDs.contains($0.entry.id) }.map { $0.entry.axBounds }
+        let preserveVerticalPair = resolved.count == 3 && established.count == 2
+            && abs(established[0].midY - established[1].midY) / max(1, screen.height)
+                > abs(established[0].midX - established[1].midX) / max(1, screen.width)
+        let spatial = newIDs.isEmpty || preserveVerticalPair
+        let proposed = spatial
+            ? WindowLayoutPlanner.frames(plan: .spatial(currentFrames),
+                minimumSizes: resolved.map { AXWindowOps.minimumSize(for: $0.window) }, in: screen, gap: gap)
+            : AutoLayoutEngine.frames(for: resolved.count, in: screen, gap: gap)
+        guard let frames = proposed,
               frames.count == resolved.count
-        else { return }
+        else { return true }
 
         // Skip if the desk already matches the target tile (within tolerance).
-        if alreadyTiled(resolved.map(\.entry), frames: frames) {
+        let order = spatial ? Array(resolved.indices)
+            : AutoLayoutEngine.spatialOrder(current: currentFrames, targets: frames,
+                newcomers: Set(resolved.indices.filter { newIDs.contains(resolved[$0].entry.id) }))
+        let ordered = order.map { resolved[$0] }
+        reflowOnReturnIDs.subtract(newIDs)
+        if alreadyTiled(ordered.map(\.entry), frames: frames) {
             Logger.log("auto-layout skip — already tiled", subsystem: "layout")
-            return
+            return true
         }
 
-        // resolved is front-to-back; frames expect oldest → newest.
-        let windows = resolved.map(\.window).reversed()
+        // Geometry, not focus order, owns slot assignment.
+        let windows = ordered.map(\.window)
         Logger.log("auto-layout tile count=\(windows.count)", subsystem: "layout")
         onApply?(Array(windows), frames, screen)
         suspendBriefly()
+        return true
     }
 
     private func alreadyTiled(_ entries: [Entry], frames: [CGRect], tolerance: CGFloat = 24) -> Bool {
-        // entries are front-to-back; frames expect oldest→newest (reversed).
-        let ordered = Array(entries.reversed())
+        // Entries and frames are already in matching spatial order.
+        let ordered = entries
         guard ordered.count == frames.count else { return false }
         for (entry, frame) in zip(ordered, frames) {
             if abs(entry.axBounds.minX - frame.minX) > tolerance
@@ -183,6 +287,7 @@ final class AutoLayoutWatcher {
     }
 
     private func isTileableCG(_ entry: Entry) -> Bool {
+        if let eligibilityProvider { return eligibilityProvider(entry) }
         let screen = WindowRuntime.usableScreen(containing: entry.axBounds)
         guard screen != .zero else { return false }
         return WindowEligibility.isTileableCGEntry(
@@ -190,15 +295,21 @@ final class AutoLayoutWatcher {
         )
     }
 
-    private struct Resolved {
+    struct Resolved {
         let entry: Entry
         let window: AXUIElement
     }
 
+    struct Resolution {
+        let windows: [Resolved]
+        let unresolvedIDs: Set<CGWindowID>
+    }
+
     /// Front-to-back tileable windows on `screen`. Non-tileable overlays are
     /// skipped — they keep their original size and never take a tile slot.
-    private func resolveTileable(from snapshot: [Entry], on screen: CGRect) -> [Resolved] {
+    private func resolveTileable(from snapshot: [Entry], on screen: CGRect) -> Resolution {
         var result: [Resolved] = []
+        var unresolvedIDs = Set<CGWindowID>()
         for entry in snapshot {
             guard WindowEligibility.isTileableCGEntry(
                 pid: entry.pid, bounds: entry.axBounds, on: screen
@@ -206,19 +317,20 @@ final class AutoLayoutWatcher {
 
             guard let win = AXWindowOps.window(pid: entry.pid, matching: entry.axBounds)
                     ?? AXWindowOps.window(pid: entry.pid, matching: entry.axBounds, tolerance: 24)
-            else { continue }
+            else { unresolvedIDs.insert(entry.id); continue }
 
             guard WindowEligibility.isTileableWindow(win, on: screen) else { continue }
             if result.contains(where: { CFEqual($0.window, win) }) { continue }
             result.append(Resolved(entry: entry, window: win))
-            if result.count >= AutoLayoutEngine.maxTileCount { break }
+            // Resolve one extra so five windows are not accidentally treated as four.
+            if result.count > AutoLayoutEngine.maxTileCount { break }
         }
-        return result
+        return Resolution(windows: result, unresolvedIDs: unresolvedIDs)
     }
 
     // MARK: - CG snapshot
 
-    private struct Entry {
+    struct Entry {
         let id: CGWindowID
         let pid: pid_t
         let axBounds: CGRect
@@ -229,6 +341,7 @@ final class AutoLayoutWatcher {
     }
 
     private func currentEntries() -> [Entry] {
+        if let snapshotProvider { return snapshotProvider() }
         let info = CGWindowListCopyWindowInfo(
             [.optionOnScreenOnly, .excludeDesktopElements],
             kCGNullWindowID

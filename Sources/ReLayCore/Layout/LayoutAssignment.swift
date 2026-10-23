@@ -6,6 +6,14 @@ import Foundation
 // Pure helpers for Layout Library slot fill + geometry. No AX writes.
 
 enum LayoutAssignment {
+    static func selectedItems(assignments: [Int: String], resolved: [Int: AXUIElement],
+                              captured: [LayoutWindowItem], fallback: (Int, String, AXUIElement) -> LayoutWindowItem) -> [LayoutWindowItem]? {
+        guard resolved.count == assignments.count else { return nil }
+        return assignments.keys.sorted().compactMap { slot in
+            guard let element = resolved[slot], let bundleID = assignments[slot] else { return nil }
+            return captured.first(where: { CFEqual($0.element, element) }) ?? fallback(slot, bundleID, element)
+        }
+    }
 
     /// Assign visible windows to template slots by preferred role, then fill
     /// leftovers in window order. Returns slotID → bundleID.
@@ -19,7 +27,7 @@ enum LayoutAssignment {
                   let bundleID = remaining[index].bundleID
             else { continue }
             assignments[slot.id] = bundleID
-            remaining.removeAll { $0.bundleID == bundleID }
+            remaining.remove(at: index)
         }
 
         for slot in template.slots {
@@ -28,10 +36,23 @@ enum LayoutAssignment {
                   let bundleID = next.bundleID
             else { continue }
             assignments[slot.id] = bundleID
-            remaining.removeAll { $0.bundleID == bundleID }
+            remaining.removeFirst()
         }
 
         return assignments
+    }
+
+    /// Resolve each slot to a distinct window, even when an app owns several.
+    static func assignedWindows(
+        assignments: [Int: String], windows: [LayoutWindowItem]
+    ) -> [Int: LayoutWindowItem] {
+        var remaining = windows
+        var result: [Int: LayoutWindowItem] = [:]
+        for slotID in assignments.keys.sorted() {
+            guard let index = remaining.firstIndex(where: { $0.bundleID == assignments[slotID] }) else { continue }
+            result[slotID] = remaining.remove(at: index)
+        }
+        return result
     }
 
     /// Normalized slot rect → pixel frame in `screen`, with padding inset.

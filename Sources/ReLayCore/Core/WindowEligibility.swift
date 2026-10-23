@@ -70,8 +70,7 @@ enum WindowEligibility {
     /// Full check before any auto-tile / companion / linked-resize write.
     static func isTileableWindow(_ window: AXUIElement, on screen: CGRect) -> Bool {
         guard AXWindowOps.isStandardWindow(window) else { return false }
-        // Non-resizable windows keep their size — never force them into a tile.
-        if AXWindowOps.isResizable(window) == false { return false }
+        // Standard fixed-size app windows participate with their exact native size.
         guard let frame = AXWindowOps.frame(window),
               isSubstantialFrame(frame, on: screen)
         else { return false }

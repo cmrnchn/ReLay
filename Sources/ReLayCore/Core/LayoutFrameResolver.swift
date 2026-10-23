@@ -54,11 +54,11 @@ enum LayoutFrameResolver {
     }
 
     /// Never stack more than this many companions into one leftover region.
-    static let maxStackedCompanions = 2
+    static let maxStackedCompanions = 3
 
     /// Frames for other windows that should fill the leftover region after a
     /// snap. Halves → opposite half; thirds → remaining two-thirds. Other
-    /// layouts → none. At most two companions are stacked; further peers must
+    /// layouts → none. At most three companions are stacked when their minimum height fits; further peers must
     /// be restored to their own saved frames (see WindowRuntime).
     static func companionFrames(
         for primary: WindowLayoutState,

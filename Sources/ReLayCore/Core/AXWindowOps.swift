@@ -174,6 +174,59 @@ enum AXWindowOps {
     static let minWritableWidth: CGFloat = 320
     static let minWritableHeight: CGFloat = 280
 
+    private struct WindowKey: Hashable {
+        let element: AXUIElement
+        static func == (lhs: WindowKey, rhs: WindowKey) -> Bool { CFEqual(lhs.element, rhs.element) }
+        func hash(into hasher: inout Hasher) { hasher.combine(CFHash(element)) }
+    }
+    private static var observedMinimumSizes: [WindowKey: CGSize] = [:]
+
+    private static var observedMaximumSizes: [WindowKey: CGSize] = [:]
+
+    private static func fixedSize(_ window: AXUIElement) -> CGSize? {
+        var settable = DarwinBoolean(false)
+        let status = AXUIElementIsAttributeSettable(window, kAXSizeAttribute as CFString, &settable)
+        if isResizable(window) == false || (status == .success && !settable.boolValue) {
+            return frame(window)?.size
+        }
+        return nil
+    }
+
+    /// Inspect roles and geometry only; never read webpage text, URLs, or input values.
+    private static func webContentInset(_ window: AXUIElement) -> CGFloat? {
+        guard let bounds = frame(window) else { return nil }
+        var queue: [(AXUIElement, Int)] = [(window, 0)]
+        var inspected = 0
+        while !queue.isEmpty && inspected < 80 {
+            let (element, depth) = queue.removeFirst()
+            inspected += 1
+            if string(element, kAXRoleAttribute) == "AXWebArea", let content = frame(element), content.width > 0 {
+                return max(0, bounds.width - min(bounds.width, content.width))
+            }
+            guard depth < 8 else { continue }
+            var ref: CFTypeRef?
+            if AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &ref) == .success,
+               let children = ref as? [AXUIElement] {
+                queue.append(contentsOf: children.prefix(80 - inspected).map { ($0, depth + 1) })
+            }
+        }
+        return nil
+    }
+
+    static func minimumSize(for window: AXUIElement) -> CGSize {
+        if let fixed = fixedSize(window) { return fixed }
+        let observed = observedMinimumSizes[WindowKey(element: window)]
+            ?? CGSize(width: minWritableWidth, height: minWritableHeight)
+        return WindowSizingPolicy.minimum(bundleID: bundleID(for: window), observed: observed,
+                                         webContentInset: webContentInset(window))
+    }
+
+    static func maximumSize(for window: AXUIElement) -> CGSize {
+        if let fixed = fixedSize(window) { return fixed }
+        return observedMaximumSizes[WindowKey(element: window)]
+            ?? CGSize(width: CGFloat.infinity, height: CGFloat.infinity)
+    }
+
     static func isWritableFrame(_ rect: CGRect) -> Bool {
         rect.width >= minWritableWidth && rect.height >= minWritableHeight
     }
@@ -200,10 +253,28 @@ enum AXWindowOps {
         var pos = rect.origin, size = rect.size
         guard let posV  = AXValueCreate(.cgPoint, &pos),
               let sizeV = AXValueCreate(.cgSize,  &size) else { return false }
-        let r1 = AXUIElementSetAttributeValue(window, kAXSizeAttribute     as CFString, sizeV)
-        let r2 = AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posV)
-        let r3 = AXUIElementSetAttributeValue(window, kAXSizeAttribute     as CFString, sizeV)
-        return r1 == .success && r2 == .success && r3 == .success
+        let before = frame(window)
+        let needsSize = before?.size != rect.size
+        let needsPosition = before?.origin != rect.origin
+        if needsSize { _ = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeV) }
+        let r2 = needsPosition ? AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posV) : .success
+        let r3 = needsSize ? AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeV) : .success
+        guard let actual = frame(window) else { return false }
+        if r2 == .success && r3 == .success,
+           abs(actual.minX - rect.minX) < 4, abs(actual.minY - rect.minY) < 4 {
+            let key = WindowKey(element: window)
+            var minimum = observedMinimumSizes[key] ?? CGSize(width: minWritableWidth, height: minWritableHeight)
+            var maximum = observedMaximumSizes[key] ?? CGSize(width: CGFloat.infinity, height: CGFloat.infinity)
+            if actual.width > rect.width + 4 { minimum.width = max(minimum.width, actual.width) }
+            if actual.height > rect.height + 4 { minimum.height = max(minimum.height, actual.height) }
+            if actual.width < rect.width - 4 { maximum.width = min(maximum.width, actual.width) }
+            if actual.height < rect.height - 4 { maximum.height = min(maximum.height, actual.height) }
+            if observedMinimumSizes.count > 256 { observedMinimumSizes.removeAll(); observedMaximumSizes.removeAll() }
+            observedMinimumSizes[key] = minimum
+            observedMaximumSizes[key] = maximum
+        }
+        return r2 == .success && r3 == .success
+            && WindowServerList.framesMatch(actual, rect, tolerance: 4)
     }
 
     static let enhancedUserInterfaceAttribute = "AXEnhancedUserInterface"

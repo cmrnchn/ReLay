@@ -40,10 +40,38 @@ final class AutoLayoutEngineTests: XCTestCase {
         XCTAssertGreaterThan(frames[3].minY, frames[0].minY)
     }
 
+    func testGridHasNoOverlapAcrossPaddingAndDisplayOrigins() {
+        for origin in [CGPoint.zero, CGPoint(x: -1920, y: 25), CGPoint(x: 1512, y: -800)] {
+            for padding: CGFloat in [0, 8, 32] {
+                let display = CGRect(origin: origin, size: CGSize(width: 1920, height: 1160))
+                let frames = AutoLayoutEngine.frames(for: 4, in: display, gap: padding)!
+                XCTAssertEqual(frames.count, 4)
+                for (index, frame) in frames.enumerated() {
+                    XCTAssertTrue(display.contains(frame))
+                    XCTAssertTrue(AXWindowOps.isWritableFrame(frame))
+                    for other in frames.dropFirst(index + 1) {
+                        let overlap = frame.intersection(other)
+                        XCTAssertTrue(overlap.isNull || overlap.isEmpty)
+                    }
+                }
+                XCTAssertEqual(frames[1].minX - frames[0].maxX, padding, accuracy: 0.5)
+                XCTAssertEqual(frames[2].minY - frames[0].maxY, padding, accuracy: 0.5)
+            }
+        }
+    }
+
+    func testGridRefusesDisplayTooShortForFourWindows() {
+        XCTAssertNil(AutoLayoutEngine.frames(for: 4, in: CGRect(x: 0, y: 0, width: 1200, height: 550)))
+    }
+
     func testOtherCountsAreIgnored() {
-        XCTAssertNil(AutoLayoutEngine.frames(for: 1, in: screen))
         XCTAssertNil(AutoLayoutEngine.frames(for: 5, in: screen))
         XCTAssertNil(AutoLayoutEngine.frames(for: 0, in: screen))
+    }
+
+    func testLastSurvivingWindowFillsUsableScreen() {
+        XCTAssertEqual(AutoLayoutEngine.frames(for: 1, in: screen, gap: 8),
+                       [CGRect(x: 4, y: 29, width: 1504, height: 912)])
     }
 
     func testTwoThirdsFramesAreBetweenHalfAndFullscreen() {

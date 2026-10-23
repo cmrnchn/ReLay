@@ -177,10 +177,19 @@ final class RuntimeMirror {
 
     private func applyCompanionLayouts(primary: pid_t, layout: WindowLayoutState) {
         guard let picker = companionPicker, let companion = picker(primary, layout) else { return }
-        let companionFrames = LayoutFrameResolver.companionFrames(for: layout, count: 1, in: screen)
-        guard let frame = companionFrames.first else { return }
-        writes.append(Write(window: companion, frame: frame))
-        frames[companion] = frame
+        let peers = frames.keys.filter { $0 != primary && !minimized.contains($0) }.sorted().filter {
+            WindowMutabilityPolicy.decision(for: bundleIDs[$0] ?? "com.example.app") == .allow
+                && WindowEligibility.isSubstantialFrame(frames[$0] ?? .zero, on: screen)
+        }
+        let companions = peers.count <= 3 ? peers : [companion]
+        let group = [primary] + companions
+        guard let targets = WindowLayoutPlanner.frames(plan: .companions(layout),
+            minimumSizes: group.map { _ in CGSize(width: AXWindowOps.minWritableWidth, height: AXWindowOps.minWritableHeight) },
+            in: screen, gap: 8) else { return }
+        for (pid, target) in zip(group, targets) {
+            if pid != primary || frames[pid] != target { writes.append(Write(window: pid, frame: target)) }
+            frames[pid] = target
+        }
     }
 
     private func minimizeOtherWindows(excluding primary: pid_t) {
@@ -206,6 +215,23 @@ final class RuntimeMirror {
         minimizedForFullscreen = []
         guard !peers.isEmpty else {
             applyCompanionLayouts(primary: primary, layout: layout)
+            return
+        }
+        if peers.count <= 3,
+           !LayoutFrameResolver.companionFrames(for: layout, count: 1, in: screen).isEmpty {
+            for peer in peers {
+                unminimized.append(peer.pid)
+                minimized.removeAll { $0 == peer.pid }
+            }
+            let group = [primary] + peers.map(\.pid)
+            if let targets = WindowLayoutPlanner.frames(plan: .companions(layout),
+                minimumSizes: group.map { _ in CGSize(width: AXWindowOps.minWritableWidth, height: AXWindowOps.minWritableHeight) },
+                in: screen, gap: 8) {
+                for (pid, target) in zip(group, targets) {
+                    writes.append(Write(window: pid, frame: target))
+                    frames[pid] = target
+                }
+            }
             return
         }
         let leftover = LayoutFrameResolver.companionFrames(for: layout, count: 1, in: screen).first

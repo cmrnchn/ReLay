@@ -1,0 +1,4 @@
+<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
+<style>body{font:18px system-ui;margin:24px}main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:16px}article{background:#eaf1f8;padding:20px;border-radius:12px;min-width:0}p{overflow-wrap:anywhere}</style>
+<h1>ReLay Safari resize validation</h1><main><article><h2>Responsive column</h2><p>This local page tests viewport reflow without accessing existing tabs.</p></article><article><h2>Native resize</h2><p>Columns should adapt while the real Safari window changes size.</p></article><article><h2>No overflow</h2><p>The document should remain within the viewport.</p></article></main>
+<script>let n=0;function report(){document.title='ReLayResizeFixture|'+innerWidth+'|'+document.documentElement.scrollWidth+'|'+n}addEventListener('resize',()=>{n++;requestAnimationFrame(report)});addEventListener('load',report)</script>

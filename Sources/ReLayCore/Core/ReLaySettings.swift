@@ -30,7 +30,7 @@ public enum ReLaySettings {
         public static let cancelThreshold: Double = 25
         public static let actionThreshold: Double = 100
         public static let flickVelocity: Double = 800
-        public static let snapDuration: Double = 0.28
+        public static let snapDuration: Double = 0.24
         public static let snapHapticsEnabled = true
         public static let interceptionEnabled = true
         /// Destination silhouette during swipe — off by default (was the "ghost").

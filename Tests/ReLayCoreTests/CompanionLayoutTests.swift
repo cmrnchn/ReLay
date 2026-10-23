@@ -38,6 +38,61 @@ final class CompanionLayoutTests: XCTestCase {
         XCTAssertLessThan(frames[0].maxY, frames[1].minY + 0.5)
     }
 
+    func testSwipeFromFourWindowGridRearrangesEveryCompanion() {
+        let sim = RuntimeMirror()
+        let grid = AutoLayoutEngine.frames(for: 4, in: sim.screen)!
+        for (i, pid) in ([101, 102, 103, 104] as [pid_t]).enumerated() {
+            sim.frames[pid] = grid[i]
+            sim.bundleIDs[pid] = "app.\(pid)"
+        }
+        sim.companionPicker = { _, _ in 102 }
+        sim.swipe(on: 101, dx: 200, dy: 0)
+        XCTAssertEqual(sim.layout, .rightHalf)
+        let frames = [101, 102, 103, 104].map { sim.frames[pid_t($0)]! }
+        for (i, frame) in frames.enumerated() {
+            for other in frames.dropFirst(i + 1) {
+                XCTAssertTrue(frame.intersection(other).isNull || frame.intersection(other).isEmpty)
+            }
+        }
+    }
+
+    func testLeavingFullscreenRearrangesAllThreeRestoredPeers() {
+        let sim = RuntimeMirror()
+        let grid = AutoLayoutEngine.frames(for: 4, in: sim.screen)!
+        for (i, pid) in ([101, 102, 103, 104] as [pid_t]).enumerated() {
+            sim.frames[pid] = grid[i]
+            sim.bundleIDs[pid] = "app.\(pid)"
+        }
+        sim.companionPicker = { _, _ in 102 }
+        sim.swipe(on: 101, dx: 0, dy: -200)
+        XCTAssertEqual(sim.minimized.count, 3)
+        sim.swipe(on: 101, dx: 0, dy: 200)
+        XCTAssertTrue(sim.minimized.isEmpty)
+        let frames = [101, 102, 103, 104].map { sim.frames[pid_t($0)]! }
+        for (i, frame) in frames.enumerated() {
+            for other in frames.dropFirst(i + 1) {
+                XCTAssertTrue(frame.intersection(other).isNull || frame.intersection(other).isEmpty)
+            }
+        }
+    }
+
+    func testFourWindowSwipeFitsThreePeersBesideExpandedPrimary() {
+        let usable = CGRect(x: 160, y: 38, width: 1760, height: 1117)
+        for layout in [WindowLayoutState.leftHalf, .rightHalf, .leftThird, .rightThird, .leftTwoThirds, .rightTwoThirds] {
+            let primary = LayoutFrameResolver.frame(for: layout, in: usable, gap: 8)
+            let peers = LayoutFrameResolver.companionFrames(for: layout, count: 3, in: usable, gap: 8)
+            XCTAssertEqual(peers.count, 3)
+            for (index, frame) in peers.enumerated() {
+                XCTAssertTrue(usable.contains(frame))
+                XCTAssertTrue(AXWindowOps.isWritableFrame(frame))
+                XCTAssertTrue(frame.intersection(primary).isNull || frame.intersection(primary).isEmpty)
+                for other in peers.dropFirst(index + 1) {
+                    XCTAssertTrue(frame.intersection(other).isNull || frame.intersection(other).isEmpty)
+                }
+            }
+        }
+    }
+
     func testFullscreenAndCenterLeaveCompanionsAlone() {
         XCTAssertTrue(LayoutFrameResolver.companionFrames(for: .fullscreen, count: 2, in: screen).isEmpty)
         XCTAssertTrue(LayoutFrameResolver.companionFrames(for: .center, count: 2, in: screen).isEmpty)
@@ -62,7 +117,7 @@ final class CompanionLayoutTests: XCTestCase {
         let left = LayoutFrameResolver.frame(for: .leftHalf, in: sim.screen)
         sim.frames[101] = left
         // Five peers with healthy sizes before fullscreen.
-        for (i, pid) in [102, 103, 104, 105, 106].enumerated() {
+        for (i, pid) in ([102, 103, 104, 105, 106] as [pid_t]).enumerated() {
             sim.frames[pid] = CGRect(x: 600, y: CGFloat(40 + i * 40), width: 500, height: 400)
             sim.bundleIDs[pid] = "com.example.\(pid)"
         }

@@ -1,147 +1,99 @@
 import AppKit
 import ApplicationServices
 
-// MARK: - Layout Motion
-// Choreographs multi-window moves so auto-organize doesn't look like the
-// desk is "thinking" — destinations appear together, AX writes land in one
-// burst, then the hints fade as one.
-//
-// IMPORTANT: hint windows must never use close() with releasedWhenClosed
-// (the AppKit default). That over-releases during the next NSApplication
-// autorelease-pool drain and crashes with SIGSEGV in releaseUntil.
-
+/// Coordinated real-window motion; adaptive final writes retain native app constraints.
 enum LayoutMotion {
+    static func shouldAnimate(requested: Bool, reduceMotion: Bool) -> Bool { requested && !reduceMotion }
+    static func changedIndices(originals: [CGRect], targets: [CGRect]) -> [Int] {
+        guard originals.count == targets.count else { return [] }
+        return originals.indices.filter { !WindowServerList.framesMatch(originals[$0], targets[$0], tolerance: 1) }
+    }
+    private struct Session {
+        let windows: [AXUIElement]
+        let animation: WindowFrameAnimation
+        let timer: Timer
+    }
+    private static var sessions: [UUID: Session] = [:]
 
-    /// Keeps hint windows alive until their fade finishes (and outlives the
-    /// caller's stack frame / animator proxies).
-    private final class HintSession {
-        let windows: [NSWindow]
-        init(_ windows: [NSWindow]) { self.windows = windows }
-
-        func tearDown() {
-            for win in windows {
-                win.animations.removeAll()
-                NSAnimationContext.beginGrouping()
-                NSAnimationContext.current.duration = 0
-                win.animator().alphaValue = 0
-                NSAnimationContext.endGrouping()
-                win.orderOut(nil)
-                win.contentView = nil
-            }
+    static func cancelAnimations() {
+        for session in sessions.values { session.timer.invalidate(); session.animation.cancel() }
+        sessions.removeAll()
+    }
+    private static func cancelOverlapping(_ windows: [AXUIElement]) {
+        let ids = sessions.keys.filter { id in
+            sessions[id]!.windows.contains { old in windows.contains { CFEqual(old, $0) } }
+        }
+        for id in ids {
+            if let old = sessions.removeValue(forKey: id) { old.timer.invalidate(); old.animation.cancel() }
         }
     }
-
-    private static var sessions: [ObjectIdentifier: HintSession] = [:]
-
-    /// Apply many frames at once. Shows a soft destination silhouette for each
-    /// target (when animation is enabled), writes every AX frame back-to-back,
-    /// then fades the silhouettes together.
-    static func apply(
-        windows: [AXUIElement],
-        frames: [CGRect],
-        duration: TimeInterval,
-        animated: Bool,
-        screenHeight: CGFloat
-    ) {
-        guard windows.count == frames.count, !windows.isEmpty else { return }
+    static func constrainedFrames(windows: [AXUIElement], requested: [CGRect], plan: WindowLayoutPlanner.Plan?, screen: CGRect) -> [CGRect]? {
+        let minima = windows.map { AXWindowOps.minimumSize(for: $0) }
+        let maxima = windows.map { AXWindowOps.maximumSize(for: $0) }
+        if let plan {
+            return WindowLayoutPlanner.frames(plan: plan, minimumSizes: minima, maximumSizes: maxima,
+                fallbackFrames: windows.compactMap { AXWindowOps.frame($0) }, in: screen, gap: ReLaySettings.layoutPadding)
+        }
+        if zip(zip(requested, minima), maxima).allSatisfy({ pair, maximum in
+            pair.0.width >= pair.1.width && pair.0.height >= pair.1.height
+                && pair.0.width <= maximum.width && pair.0.height <= maximum.height
+        }) { return requested }
+        guard !screen.isEmpty, windows.count > 1 else { return nil }
+        return WindowLayoutPlanner.frames(plan: .spatial(requested), minimumSizes: minima, maximumSizes: maxima,
+                                           in: screen, gap: ReLaySettings.layoutPadding)
+    }
+    private static func write(_ windows: [AXUIElement], frames: [CGRect]) -> Bool {
+        var matched = true
+        for (window, target) in zip(windows, frames) {
+            if let current = AXWindowOps.frame(window), WindowServerList.framesMatch(current, target, tolerance: 1) { continue }
+            if !AXWindowOps.setFrame(window, target, prepareApp: false) { matched = false }
+        }
+        return matched
+    }
+    private static func finish(windows: [AXUIElement], targets: [CGRect], originals: [CGRect], plan: WindowLayoutPlanner.Plan?, screen: CGRect) -> Bool {
+        var proposed = targets
+        for _ in 0..<4 {
+            if write(windows, frames: proposed) { return true }
+            guard let adapted = constrainedFrames(windows: windows, requested: proposed, plan: plan, screen: screen) else { break }
+            proposed = adapted
+        }
+        _ = write(windows, frames: originals)
+        Logger.log("layout restored — app constraints prevented a safe fit", subsystem: "layout")
+        return false
+    }
+    /// True means accepted; animated requests verify/adapt final geometry on completion.
+    @discardableResult
+    static func apply(windows: [AXUIElement], frames: [CGRect], duration: TimeInterval, animated: Bool,
+                      screenHeight: CGFloat, plan: WindowLayoutPlanner.Plan? = nil, screen: CGRect = .zero) -> Bool {
         assert(Thread.isMainThread)
-
-        // 1. Disable enhanced-UI animation on every involved app first so the
-        //    size/position/size writes don't race a system animation.
-        var preparedPIDs = Set<pid_t>()
-        for win in windows {
+        guard windows.count == frames.count, !windows.isEmpty else { return false }
+        cancelOverlapping(windows)
+        let originals = windows.compactMap { AXWindowOps.frame($0) }
+        guard originals.count == windows.count,
+              let targets = constrainedFrames(windows: windows, requested: frames, plan: plan, screen: screen) else { return false }
+        guard !changedIndices(originals: originals, targets: targets).isEmpty else { return true }
+        var prepared = Set<pid_t>()
+        for window in windows {
             var pid: pid_t = 0
-            AXUIElementGetPid(win, &pid)
-            guard preparedPIDs.insert(pid).inserted else { continue }
-            AXWindowOps.disableEnhancedUserInterface(owning: win)
+            AXUIElementGetPid(window, &pid)
+            if prepared.insert(pid).inserted { AXWindowOps.disableEnhancedUserInterface(owning: window) }
         }
-
-        let destinations = Array(zip(windows, frames))
-
-        var session: HintSession?
-        if animated {
-            let hints = destinations.map { _, frame in
-                makeHint(frame: axToAppKit(frame, screenHeight: screenHeight))
-            }
-            let s = HintSession(hints)
-            sessions[ObjectIdentifier(s)] = s
-            session = s
-
-            for hint in hints {
-                hint.alphaValue = 0
-                hint.orderFront(nil)
-            }
-            // Instant present — avoid overlapping fade-in + fade-out animations.
-            for hint in hints {
-                hint.alphaValue = 0.22
-            }
+        guard shouldAnimate(requested: animated, reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion) else {
+            return finish(windows: windows, targets: targets, originals: originals, plan: plan, screen: screen)
         }
-
-        // 2. Commit every frame in one tight burst — no async between windows.
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        for (win, frame) in destinations {
-            AXWindowOps.setFrame(win, frame, prepareApp: false)
+        let id = UUID()
+        let animation = WindowFrameAnimation(originals: originals, targets: targets,
+            duration: min(0.35, max(0.10, duration)), startedAt: ProcessInfo.processInfo.systemUptime,
+            write: { write(windows, frames: $0) }, complete: {
+                sessions.removeValue(forKey: id)?.timer.invalidate()
+                _ = finish(windows: windows, targets: targets, originals: originals, plan: plan, screen: screen)
+            })
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { _ in
+            animation.advance(at: ProcessInfo.processInfo.systemUptime)
         }
-        CATransaction.commit()
-
-        // 3. Shared fade-out; retain the session until completion.
-        guard let session else { return }
-        let fade = max(0.18, duration * 0.9)
-        let sessionID = ObjectIdentifier(session)
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = fade
-            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
-            for hint in session.windows {
-                hint.animator().alphaValue = 0
-            }
-        }, completionHandler: {
-            session.tearDown()
-            sessions.removeValue(forKey: sessionID)
-        })
-    }
-
-    // MARK: - Hint windows
-
-    private static func makeHint(frame: CGRect) -> NSWindow {
-        let win = NSWindow(
-            contentRect: NSRect(origin: .zero, size: frame.size),
-            styleMask: .borderless,
-            backing: .buffered,
-            defer: false
-        )
-        // Critical: we own lifetime via HintSession — never auto-release on close.
-        win.isReleasedWhenClosed = false
-        win.level = .popUpMenu
-        win.backgroundColor = .clear
-        win.isOpaque = false
-        win.ignoresMouseEvents = true
-        win.hasShadow = false
-        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        win.setFrame(frame, display: false)
-
-        let vfx = NSVisualEffectView(frame: NSRect(origin: .zero, size: frame.size))
-        vfx.autoresizingMask = [.width, .height]
-        vfx.material = .hudWindow
-        vfx.blendingMode = .withinWindow
-        vfx.state = .active
-        vfx.wantsLayer = true
-        vfx.layer?.cornerRadius = 14
-        vfx.layer?.masksToBounds = true
-        vfx.layer?.borderWidth = 1.25
-        vfx.layer?.borderColor = NSColor.white.withAlphaComponent(0.35).cgColor
-
-        let tint = NSView(frame: vfx.bounds)
-        tint.autoresizingMask = [.width, .height]
-        tint.wantsLayer = true
-        tint.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.14).cgColor
-        vfx.addSubview(tint)
-
-        win.contentView = vfx
-        return win
-    }
-
-    private static func axToAppKit(_ r: CGRect, screenHeight: CGFloat) -> CGRect {
-        CGRect(x: r.origin.x, y: screenHeight - r.origin.y - r.height, width: r.width, height: r.height)
+        sessions[id] = Session(windows: windows, animation: animation, timer: timer)
+        RunLoop.main.add(timer, forMode: .common)
+        _ = screenHeight // API retained for existing AppKit callers.
+        return true
     }
 }
