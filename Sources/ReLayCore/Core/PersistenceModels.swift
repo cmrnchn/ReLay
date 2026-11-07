@@ -9,6 +9,8 @@ public struct SavedLayout: Codable, Identifiable {
     public let templateID: String
     /// slot index → bundle ID of the preferred app
     public var slotBundleIDs: [Int: String]
+    /// Connected custom geometry; absent in legacy preset workspaces.
+    public var connectedLayout: ConnectedLayout?
     public let createdAt: Date
     public var lastUsedAt: Date
     public var usageCount: Int
@@ -18,6 +20,7 @@ public struct SavedLayout: Codable, Identifiable {
         name: String,
         templateID: String,
         slotBundleIDs: [Int: String],
+        connectedLayout: ConnectedLayout? = nil,
         createdAt: Date = Date(),
         lastUsedAt: Date = Date(),
         usageCount: Int = 0
@@ -26,6 +29,7 @@ public struct SavedLayout: Codable, Identifiable {
         self.name = name
         self.templateID = templateID
         self.slotBundleIDs = slotBundleIDs
+        self.connectedLayout = connectedLayout
         self.createdAt = createdAt
         self.lastUsedAt = lastUsedAt
         self.usageCount = usageCount

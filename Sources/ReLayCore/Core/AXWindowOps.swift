@@ -54,7 +54,7 @@ enum AXWindowOps {
     /// Topmost *standard* AX window under a global point (Quartz / AX top-left).
     /// Dialogs / floating panels are skipped so gestures and edge-resize never
     /// latch onto menu-bar dropdowns or popups.
-    static func window(at point: CGPoint) -> AXUIElement? {
+    static func window(at point: CGPoint, forGesture: Bool = false) -> AXUIElement? {
         let systemWide = AXUIElementCreateSystemWide()
         var element: AXUIElement?
         guard AXUIElementCopyElementAtPosition(
@@ -66,6 +66,7 @@ enum AXWindowOps {
         let start = element
         else { return nil }
         let hit = enclosingWindow(startingAt: start)
+        if forGesture { return hit.flatMap { isGestureWindow($0) ? $0 : nil } }
         if let hit, isStandardWindow(hit) { return hit }
         // Hit landed on a sheet/popover — prefer the app's front standard window.
         if let hit { return standardWindowNear(hit) }
@@ -74,13 +75,14 @@ enum AXWindowOps {
 
     /// Resolve an AX window for a window-server entry (pid + bounds).
     /// Cheaper than `allVisible()` when you already know which window you want.
-    static func window(pid: pid_t, matching bounds: CGRect, tolerance: CGFloat = 4) -> AXUIElement? {
+    static func window(pid: pid_t, matching bounds: CGRect, tolerance: CGFloat = 4, forGesture: Bool = false,
+                       includeUnmanaged: Bool = false) -> AXUIElement? {
         let axApp = AXUIElementCreateApplication(pid)
         var ref: CFTypeRef?
         guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &ref) == .success,
               let list = ref as? [AXUIElement]
         else { return nil }
-        for win in list where isStandardWindow(win) {
+        for win in list where includeUnmanaged || (forGesture ? isGestureWindow(win) : isStandardWindow(win)) {
             guard let f = frame(win), WindowServerList.framesMatch(f, bounds, tolerance: tolerance)
             else { continue }
             return win
@@ -96,12 +98,13 @@ enum AXWindowOps {
 
     static func allVisible() -> [AXUIElement] {
         var result: [AXUIElement] = []
+        let order = WindowServerList.onScreenOrder(normalLayerOnly: false)
         for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
             let axApp = AXUIElementCreateApplication(app.processIdentifier)
             var ref: CFTypeRef?
             guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &ref) == .success,
                   let list = ref as? [AXUIElement] else { continue }
-            result.append(contentsOf: list.filter(isStandardWindow))
+            result.append(contentsOf: list.filter { isStandardWindow($0, order: order) })
         }
         return result
     }
@@ -125,6 +128,24 @@ enum AXWindowOps {
     /// most notably Finder's desktop, which is an `AXScrollArea` the size of
     /// the whole display and therefore beats every real window on area.
     static func isStandardWindow(_ window: AXUIElement) -> Bool {
+        isStandardWindow(window, order: WindowServerList.onScreenOrder(normalLayerOnly: false))
+    }
+
+    /// Explicit title-bar swipes may opt a floating panel into a snap. This is
+    /// deliberately separate from the automatic/companion eligibility gate.
+    static func isGestureWindow(_ window: AXUIElement) -> Bool {
+        WindowEligibility.isGestureWindow(role: string(window, kAXRoleAttribute),
+            subrole: string(window, kAXSubroleAttribute), minimized: bool(window, kAXMinimizedAttribute))
+    }
+
+    static func isFloatingWindow(_ window: AXUIElement, layer: Int) -> Bool {
+        let role = string(window, kAXRoleAttribute), subrole = string(window, kAXSubroleAttribute)
+        let minimized = bool(window, kAXMinimizedAttribute)
+        return WindowEligibility.isGestureWindow(role: role, subrole: subrole, minimized: minimized)
+            && !WindowEligibility.isDocumentWindow(role: role, subrole: subrole, minimized: minimized, layer: layer)
+    }
+
+    private static func isStandardWindow(_ window: AXUIElement, order: [WindowServerList.Entry]) -> Bool {
         guard string(window, kAXRoleAttribute) == (kAXWindowRole as String) else { return false }
         let subrole = string(window, kAXSubroleAttribute)
         // Explicitly reject dialogs / floating panels even if some apps mislabel.
@@ -134,7 +155,13 @@ enum AXWindowOps {
             return false
         }
         guard subrole == (kAXStandardWindowSubrole as String) else { return false }
-        return bool(window, kAXMinimizedAttribute) != true
+        var pid: pid_t = 0
+        AXUIElementGetPid(window, &pid)
+        let layer = frame(window).flatMap { bounds in
+            WindowServerList.zOrder(of: bounds, pid: pid, in: order).map { order[$0].layer }
+        }
+        return WindowEligibility.isDocumentWindow(role: kAXWindowRole as String, subrole: subrole,
+            minimized: bool(window, kAXMinimizedAttribute), layer: layer)
     }
 
     /// `nil` when AX does not expose the attribute (treat as unknown / allow).
@@ -234,8 +261,11 @@ enum AXWindowOps {
     /// - Parameter prepareApp: When false, skips the EUI disable probe — caller
     ///   must have already called `disableEnhancedUserInterface` for this app
     ///   (e.g. once at the start of a linked-resize session).
+    /// - Parameter knownBefore: A fresh frame read immediately before this call;
+    ///   skips only the pre-write read, never post-write verification.
     @discardableResult
-    static func setFrame(_ window: AXUIElement, _ rect: CGRect, prepareApp: Bool = true) -> Bool {
+    static func setFrame(_ window: AXUIElement, _ rect: CGRect, prepareApp: Bool = true,
+                         knownBefore: CGRect? = nil) -> Bool {
         guard isWritableFrame(rect) else {
             Logger.log(
                 "refusing undersized frame \(Int(rect.width))x\(Int(rect.height))",
@@ -253,7 +283,7 @@ enum AXWindowOps {
         var pos = rect.origin, size = rect.size
         guard let posV  = AXValueCreate(.cgPoint, &pos),
               let sizeV = AXValueCreate(.cgSize,  &size) else { return false }
-        let before = frame(window)
+        let before = knownBefore ?? frame(window)
         let needsSize = before?.size != rect.size
         let needsPosition = before?.origin != rect.origin
         if needsSize { _ = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeV) }

@@ -45,3 +45,36 @@ exercise adaptive grid rows and three-peer arrangements. To additionally test
 a representative document window from each eligible currently running app,
 add `RELAY_LIVE_APPS=1`. Those app frames are saved and restored after each
 case. This changes window geometry briefly; it does not interact with content.
+
+## Native Library save / restore flow
+
+`LayoutLibrarySaveRestoreLiveTests` exercises the real AppKit save sheet, a
+temporary history store, persisted named-workspace cards, preview-only selection,
+and the explicit Restore button. It quits and relaunches only the disposable
+fixture app `com.relay.library-validation`, which must already be registered and
+running. Build that app from `FourWindowFixture.swift`; name its executable in
+its bundle's Info.plist and place the bundle in a normal application directory
+so the Library can resolve its app identity. Keep the installed ReLay stopped
+during the test to avoid its auto-layout watcher competing with fixture writes.
+
+```sh
+RELAY_LIBRARY_UI_LIVE=1 swift test -c release --filter LayoutLibrarySaveRestoreLiveTests
+```
+
+The test saves no personal workspace data and never assigns personal app windows.
+It validates native controls, persistence, and actual AX frames; it does not
+substitute for a visual screenshot or physical keyboard/trackpad signoff.
+
+## Floating panels: manual placement only
+
+Stop the running ReLay watcher before this isolated check. It creates a disposable
+document and an always-on-top panel, checks that only the document is eligible for
+automatic tiling, resolves an explicit panel title-bar hit, places/restores only
+that panel, and verifies the document did not move. It does not synthesize a
+physical swipe or change another app's window level / Space membership.
+
+```sh
+swiftc Tests/Fixtures/FloatingWindowFixture.swift -o /tmp/relay-floating-fixture
+RELAY_FLOATING_LIVE=1 RELAY_FLOATING_FIXTURE_EXECUTABLE=/tmp/relay-floating-fixture \
+  swift test -c release --filter FloatingWindowLiveTests
+```

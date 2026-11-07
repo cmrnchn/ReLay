@@ -7,14 +7,22 @@ import CoreGraphics
 
 enum LayoutFrameResolver {
 
+    /// Screenshot-approved Quick Chat-sized fallback, in macOS points. A real
+    /// remembered floating frame takes precedence in the reducer.
+    static let defaultFloatingSize = CGSize(width: 400, height: 400)
+
     static func frame(for layout: WindowLayoutState, in screen: CGRect, gap: CGFloat = 8) -> CGRect {
         let m = Metrics(screen: screen, gap: gap)
 
         switch layout {
-        // `.floating` means "geometry unknown". It is never a good idea to
-        // apply it, so it falls back to the same rect as `.fullscreen` rather
-        // than the raw screen — which would be larger than fullscreen.
-        case .floating, .fullscreen:
+        case .floating:
+            let width = min(defaultFloatingSize.width, m.w)
+            let height = min(defaultFloatingSize.height, m.h)
+            let x = m.x0 + (m.w - width) / 2
+            let y = m.y0 + (m.h - height) / 2
+            return m.rect(x, y, x + width, y + height)
+
+        case .fullscreen:
             return m.rect(m.x0, m.y0, m.maxX, m.maxY)
 
         case .center:

@@ -1,6 +1,21 @@
 import Cocoa
 import ApplicationServices
 
+/// Usable geometry is a snapshot for one gesture, not a per-scroll query.
+struct GestureScreenCache {
+    private var cached: CGRect?
+
+    mutating func screen(for phase: WindowIntent.Phase, startFrame: CGRect,
+                         resolve: (CGRect) -> CGRect) -> CGRect {
+        if phase == .began {
+            cached = startFrame == .zero ? .zero : resolve(startFrame)
+        }
+        return cached ?? .zero
+    }
+
+    mutating func reset() { cached = nil }
+}
+
 // MARK: - Window Runtime
 // Orchestrator: receive intent → resolve window → ask policy → call AX.
 // No AX logic. No heuristics. No persistence. No singleton.
@@ -10,6 +25,7 @@ public final class WindowRuntime: EventTapCaptureDelegate {
     private let capture: EventTapCapture
     private var state:          State  = State()
     private var activeBundleID: String = ""
+    private var gestureScreen = GestureScreenCache()
     private var config:         Config
 
     private var snapTargetOverlay: NSWindow?
@@ -17,6 +33,7 @@ public final class WindowRuntime: EventTapCaptureDelegate {
     private var edgeResizeActive = false
     private let dividers = DividerSliderController()
     private let autoLayout = AutoLayoutWatcher()
+    private let floatingReflow = FloatingReflowWatcher()
 
     /// Peer stashed when entering fullscreen — frame is the pre-minimize geometry.
     private struct StashedPeer {
@@ -63,14 +80,17 @@ public final class WindowRuntime: EventTapCaptureDelegate {
     }
 
     public func stop() {
+        gestureScreen.reset()
         LayoutMotion.cancelAnimations()
         capture.stop()
         autoLayout.stop()
+        floatingReflow.stop()
         dividers.hideAll()
     }
 
     private func syncAutoLayout() {
         autoLayout.stop()
+        floatingReflow.stop()
         guard ReLaySettings.autoLayoutEnabled else {
             Logger.log("auto-layout watcher off", subsystem: "layout")
             return
@@ -83,6 +103,7 @@ public final class WindowRuntime: EventTapCaptureDelegate {
                 self?.expandToFullscreen(window, on: screen)
             }
         )
+        floatingReflow.start()
         Logger.log("auto-layout watcher on", subsystem: "layout")
     }
 
@@ -96,10 +117,11 @@ public final class WindowRuntime: EventTapCaptureDelegate {
             autoLayout.suspendBriefly()
             let ts = ProcessInfo.processInfo.systemUptime
             let hitTestWindow = TitleBarHitTest.windowForGesture(at: intent.location)
-            let frontmost = AXWindowOps.frontmost()
-            window = hitTestWindow ?? frontmost
+            // A failed title-bar hit is not permission to snap a different,
+            // focused document behind a floating panel.
+            window = hitTestWindow
             let windowTitle = window.flatMap { AXWindowOps.title($0) } ?? "nil"
-            let source = hitTestWindow != nil ? "hitTest" : "frontmost"
+            let source = hitTestWindow != nil ? "hitTest" : "none"
             Logger.log("gesture began: got window from \(source), title=\(windowTitle) ts=\(String(format: "%.3f", ts))", subsystem: "input")
         } else {
             window = state.activeWindow
@@ -111,8 +133,14 @@ public final class WindowRuntime: EventTapCaptureDelegate {
         } else {
             startFrame = state.startFrame
         }
-        // Screen is stable for the gesture — reuse startFrame; do not re-AX every scroll tick.
-        let screen = startFrame == .zero ? .zero : Self.usableScreen(containing: startFrame)
+        // Stage Manager geometry is resolved once and stays stable until reset.
+        let screen = gestureScreen.screen(for: intent.phase, startFrame: startFrame,
+                                          resolve: Self.usableScreen)
+        defer {
+            if intent.phase == .ended || intent.phase == .cancelled {
+                gestureScreen.reset()
+            }
+        }
 
         // Read the layout off the screen instead of remembering what we last
         // did: the window may have been moved by hand, resized by its app, or
@@ -176,9 +204,8 @@ public final class WindowRuntime: EventTapCaptureDelegate {
             if curr.shouldMinimize {
                 dismissPreview(animated: false)
                 if WindowMutabilityPolicy.decision(for: activeBundleID) == .allow {
-                    let screen = curr.startFrame.isEmpty
-                        ? .zero
-                        : Self.usableScreen(containing: curr.startFrame)
+                    let screen = gestureScreen.screen(for: .changed, startFrame: curr.startFrame,
+                                                      resolve: Self.usableScreen)
                     // Capture peers before minimize so CG still lists them.
                     let peers = screen == .zero ? [] : otherWindows(excluding: window, on: screen)
                     AXWindowOps.minimize(window)
@@ -197,7 +224,8 @@ public final class WindowRuntime: EventTapCaptureDelegate {
             // Only record the new layout if the window was actually moved.
             var committedLayout = prev.layout
             if WindowMutabilityPolicy.decision(for: activeBundleID) == .allow {
-                let screen = Self.usableScreen(containing: curr.targetFrame)
+                let screen = gestureScreen.screen(for: .changed, startFrame: curr.startFrame,
+                                                  resolve: Self.usableScreen)
                 // Snapshot companions before the primary grows — CG/AX matching
                 // is more reliable against the pre-fullscreen geometry.
                 let peers = otherWindows(excluding: window, on: screen)
@@ -517,6 +545,7 @@ public final class WindowRuntime: EventTapCaptureDelegate {
     }
 
     private func resetGestureState(preservingLayout layout: WindowLayoutState, floatingFrame: CGRect) {
+        gestureScreen.reset()
         state = State()
         state.layout = layout
         state.floatingFrame = floatingFrame

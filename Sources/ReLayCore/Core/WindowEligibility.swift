@@ -9,6 +9,18 @@ import CoreGraphics
 
 enum WindowEligibility {
 
+    static func isGestureWindow(role: String?, subrole: String?, minimized: Bool?) -> Bool {
+        role == "AXWindow" && minimized != true
+            && (subrole == "AXStandardWindow" || subrole == "AXFloatingWindow")
+    }
+
+    /// Accessibility labels alone are insufficient: some utility panels use
+    /// AXStandardWindow even while the window server keeps them above documents.
+    static func isDocumentWindow(role: String?, subrole: String?, minimized: Bool?, layer: Int?) -> Bool {
+        role == "AXWindow" && subrole == "AXStandardWindow" && minimized != true
+            && (layer == nil || layer == 0)
+    }
+
     /// Absolute floor (matches AX write floor).
     static let minWidth: CGFloat = AXWindowOps.minWritableWidth
     static let minHeight: CGFloat = AXWindowOps.minWritableHeight

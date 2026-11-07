@@ -44,9 +44,11 @@ final class EdgeResizeCoordinator {
         // Detection allows slack so slightly drifted tiles still link.
         let detectGap = max(gap, LinkedResize.defaultGap)
 
-        let order = WindowServerList.onScreenOrder()
-        guard let hit = WindowServerList.topmost(
-                at: location, in: order, expandBy: LinkedResize.edgeThickness
+        let completeOrder = WindowServerList.onScreenOrder(normalLayerOnly: false)
+            .filter { WindowEligibility.isTileableApp(pid: $0.pid) }
+        let order = completeOrder.filter { $0.layer == 0 }
+        guard let hit = WindowServerList.linkedResizeTarget(
+                at: location, in: completeOrder, slack: LinkedResize.edgeThickness
               ),
               let cgEdge = LinkedResize.edge(at: location, of: hit.bounds)
         else {
@@ -60,9 +62,7 @@ final class EdgeResizeCoordinator {
             return false
         }
 
-        guard let primary = AXWindowOps.window(pid: hit.pid, matching: hit.bounds)
-                ?? AXWindowOps.window(at: location)
-                ?? AXWindowOps.frontmost(),
+        guard let primary = AXWindowOps.window(pid: hit.pid, matching: hit.bounds),
               let primaryFrame = AXWindowOps.frame(primary)
         else {
             Logger.log("linked-edge abort: no AX primary", subsystem: "layout")

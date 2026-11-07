@@ -97,10 +97,7 @@ final class LayoutTilingInvariantTests: XCTestCase {
         }
     }
 
-    /// `.floating` resolves to the raw screen rect — larger than `.fullscreen`
-    /// and ignoring the gap entirely. The transition graph *does* route into
-    /// `.floating` (fullscreen/center/sixth + swipe down), so this frame is
-    /// applied to real windows.
+    /// The compact floating fallback must also stay inside the usable display.
     func testFloatingFrameIsNotLargerThanFullscreen() {
         for (name, screen) in screens {
             let floating = LayoutFrameResolver.frame(for: .floating, in: screen, gap: gap)

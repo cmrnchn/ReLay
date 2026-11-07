@@ -1,4 +1,40 @@
-# Installed build validation — 2026-10-22
+# ReLay validation record
+
+## Layout Library candidate — 2026-10-23
+
+Installed at `/Applications/ReLay.app`, version 1.1.0 build 3. Executable SHA-256:
+`0d9d6e49f55b3a0af8876331485740bdef52f28d7ec4f260ec598b9faf69741b`.
+Strict signature verification, the existing installation's designated requirement,
+and built/installed executable comparison passed. Accessibility was not reset.
+Fresh installed startup has not yet been checked: ReLay remains stopped pending
+an unlocked desktop for the final live run.
+
+- Final standard suite: 196 tests, 18 opt-in skips, zero failures.
+- New input regressions first failed, then passed: key-capable panel, accessibility
+  card activation, preview-only workspace selection, slot removal, and Return not
+  restoring a workspace while its text field is being edited.
+- Native AppKit save-sheet / persisted-name reload / saved-card preview / explicit
+  Restore / missing-fixture-app relaunch flow passed repeatedly. The temporary
+  store and dedicated fixture app prevented personal window or workspace changes.
+- The final combined live rerun was blocked before the save flow because fixture
+  windows were unavailable. Read-only system diagnostics confirmed
+  `IOConsoleLocked=Yes` and `CGSSessionScreenIsLocked=Yes`. It is not a passing
+  final live gate. Computer viewing also failed with ScreenCaptureKit error -3811.
+- One AppKit conflicting-constraints warning remains during the native save flow.
+  Functional assertions passed, but its visible impact has not been inspected.
+  Optional automatic card scrolling and an unsuccessful deferred-refresh experiment
+  were removed. Do not claim this warning is fixed or visual polish is signed off.
+- An independent read-only review found no important functional regressions.
+
+Final logs: `/tmp/relay-library-offline-final.log`,
+`/tmp/relay-library-offline-final-install.log`. Passing native-flow evidence:
+`/tmp/relay-library-final-validation.log`. Locked-desktop failure evidence:
+`/tmp/relay-library-release-gate.log`, `/tmp/relay-library-final-gate.log`.
+Pre-Library rollback: `archives/ReLay.app.bak-20261023-122321`.
+Latest intermediate backup: `archives/ReLay.app.bak-20261023-124555`.
+These Library changes have not been pushed or published as a new GitHub release.
+
+## Historical installed validation — 2026-10-22
 
 Installed application: `/Applications/ReLay.app`
 

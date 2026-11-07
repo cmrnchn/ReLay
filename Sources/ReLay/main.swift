@@ -39,6 +39,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Logger.log("runtime active", subsystem: "startup")
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showLibrary()
+        return true
+    }
+
+    private func showLibrary() {
+        let library = LayoutLibrary.shared
+        if !library.isPresented { library.present(triggerWindow: getFrontmostWindow()) }
+        NSApp.activate(ignoringOtherApps: true)
+        library.window?.makeKeyAndOrderFront(nil)
+    }
+
     private func setupWindowObservers() {
         NotificationCenter.default.addObserver(
             forName: NSWindow.didBecomeMainNotification,

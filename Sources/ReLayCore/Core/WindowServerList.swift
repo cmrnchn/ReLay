@@ -10,6 +10,15 @@ import CoreGraphics
 
 enum WindowServerList {
 
+    static func linkedResizeTarget(at point: CGPoint, in order: [Entry], slack: CGFloat,
+                                   ownerAllowed: (pid_t) -> Bool = { _ in true }) -> Entry? {
+        // An overlay occludes the document beneath it, even when we cannot resize
+        // the overlay. Never reach through it to start a linked resize.
+        guard let hit = topmost(at: point, in: order.filter { ownerAllowed($0.pid) }, expandBy: slack),
+              hit.layer == 0 else { return nil }
+        return hit
+    }
+
     struct Entry {
         let pid: pid_t
         /// Quartz / AX top-left global coordinates.
@@ -17,6 +26,11 @@ enum WindowServerList {
         /// Window server layer. Normal app windows are `0`.
         let layer: Int
         let alpha: CGFloat
+        let id: CGWindowID?
+
+        init(pid: pid_t, bounds: CGRect, layer: Int, alpha: CGFloat, id: CGWindowID? = nil) {
+            self.pid = pid; self.bounds = bounds; self.layer = layer; self.alpha = alpha; self.id = id
+        }
     }
 
     /// Front-to-back, current Space only, desktop elements excluded.
@@ -41,7 +55,8 @@ enum WindowServerList {
                 pid: pid,
                 bounds: CGRect(x: x, y: y, width: w, height: h),
                 layer: layer,
-                alpha: alpha
+                alpha: alpha,
+                id: entry[kCGWindowNumber as String] as? CGWindowID
             )
         }
     }

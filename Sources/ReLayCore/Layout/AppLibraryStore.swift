@@ -27,6 +27,7 @@ public final class AppLibraryStore {
 
     public func refresh() {
         var apps: [AppInfo] = []
+        var indexed: [String: AppInfo] = [:]
         let fm = FileManager.default
         let searchDirs: [URL] = [
             URL(fileURLWithPath: "/Applications"),
@@ -49,13 +50,14 @@ public final class AppLibraryStore {
                     ?? url.deletingPathExtension().lastPathComponent
                 let icon = NSWorkspace.shared.icon(forFile: url.path)
                 let info = AppInfo(id: bid, name: name, url: url, icon: icon)
-                if byBundleID[bid] == nil {   // first occurrence wins (avoids dupes)
+                if indexed[bid] == nil {   // first occurrence wins within this scan
                     apps.append(info)
-                    byBundleID[bid] = info
+                    indexed[bid] = info
                 }
             }
         }
         allApps = apps.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        byBundleID = indexed
         Logger.log("app library: \(allApps.count) apps indexed", subsystem: "expose")
     }
 

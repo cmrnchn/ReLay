@@ -3,6 +3,13 @@ import ApplicationServices
 
 /// Coordinated real-window motion; adaptive final writes retain native app constraints.
 enum LayoutMotion {
+    static func restoreOriginalFrames(_ frames: [CGRect], write: (Int, CGRect) -> Bool,
+                                      read: (Int) -> CGRect?) -> Bool {
+        for (index, frame) in frames.enumerated() { _ = write(index, frame) }
+        return frames.enumerated().allSatisfy { index, frame in
+            read(index).map { WindowServerList.framesMatch($0, frame, tolerance: 4) } ?? false
+        }
+    }
     static func shouldAnimate(requested: Bool, reduceMotion: Bool) -> Bool { requested && !reduceMotion }
     static func changedIndices(originals: [CGRect], targets: [CGRect]) -> [Int] {
         guard originals.count == targets.count else { return [] }
@@ -27,9 +34,23 @@ enum LayoutMotion {
             if let old = sessions.removeValue(forKey: id) { old.timer.invalidate(); old.animation.cancel() }
         }
     }
-    static func constrainedFrames(windows: [AXUIElement], requested: [CGRect], plan: WindowLayoutPlanner.Plan?, screen: CGRect) -> [CGRect]? {
+    static func constrainedFrames(windows: [AXUIElement], requested: [CGRect], plan: WindowLayoutPlanner.Plan?, screen: CGRect,
+                                  avoiding obstacles: [CGRect] = []) -> [CGRect]? {
         let minima = windows.map { AXWindowOps.minimumSize(for: $0) }
         let maxima = windows.map { AXWindowOps.maximumSize(for: $0) }
+        if !obstacles.isEmpty {
+            let fits = requested.count == windows.count && requested.enumerated().allSatisfy { i, frame in
+                screen.insetBy(dx: -0.5, dy: -0.5).contains(frame)
+                    && frame.width >= minima[i].width && frame.height >= minima[i].height
+                    && frame.width <= maxima[i].width && frame.height <= maxima[i].height
+                    && obstacles.allSatisfy { frame.intersection($0.insetBy(dx: -ReLaySettings.layoutPadding,
+                        dy: -ReLaySettings.layoutPadding)).isEmpty }
+                    && requested.prefix(i).allSatisfy { frame.intersection($0).isEmpty }
+            }
+            if fits { return requested }
+            return FloatingExclusionPlanner.frames(current: requested, minimumSizes: minima, maximumSizes: maxima,
+                obstacles: obstacles, screen: screen, gap: ReLaySettings.layoutPadding)
+        }
         if let plan {
             return WindowLayoutPlanner.frames(plan: plan, minimumSizes: minima, maximumSizes: maxima,
                 fallbackFrames: windows.compactMap { AXWindowOps.frame($0) }, in: screen, gap: ReLaySettings.layoutPadding)
@@ -43,34 +64,55 @@ enum LayoutMotion {
                                            in: screen, gap: ReLaySettings.layoutPadding)
     }
     private static func write(_ windows: [AXUIElement], frames: [CGRect]) -> Bool {
-        var matched = true
         for (window, target) in zip(windows, frames) {
-            if let current = AXWindowOps.frame(window), WindowServerList.framesMatch(current, target, tolerance: 1) { continue }
-            if !AXWindowOps.setFrame(window, target, prepareApp: false) { matched = false }
+            let current = AXWindowOps.frame(window)
+            if let current, WindowServerList.framesMatch(current, target, tolerance: 1) { continue }
+            if !AXWindowOps.setFrame(window, target, prepareApp: false, knownBefore: current) { return false }
         }
-        return matched
+        return true
     }
-    private static func finish(windows: [AXUIElement], targets: [CGRect], originals: [CGRect], plan: WindowLayoutPlanner.Plan?, screen: CGRect) -> Bool {
+    private static func finish(windows: [AXUIElement], targets: [CGRect], originals: [CGRect], plan: WindowLayoutPlanner.Plan?, screen: CGRect,
+                               obstacles: [CGRect], reportFailure: () -> Void) -> Bool {
         var proposed = targets
         for _ in 0..<4 {
             if write(windows, frames: proposed) { return true }
-            guard let adapted = constrainedFrames(windows: windows, requested: proposed, plan: plan, screen: screen) else { break }
+            guard let adapted = constrainedFrames(windows: windows, requested: proposed, plan: plan, screen: screen,
+                avoiding: obstacles) else { break }
             proposed = adapted
         }
-        _ = write(windows, frames: originals)
-        Logger.log("layout restored — app constraints prevented a safe fit", subsystem: "layout")
+        let restored = restoreOriginalFrames(originals, write: { index, frame in
+            let before = AXWindowOps.frame(windows[index])
+            if let before, WindowServerList.framesMatch(before, frame, tolerance: 1) { return true }
+            return AXWindowOps.setFrame(windows[index], frame, prepareApp: false, knownBefore: before)
+        }, read: { AXWindowOps.frame(windows[$0]) })
+        if restored {
+            reportFailure()
+            Logger.log("layout restored — app constraints prevented a safe fit", subsystem: "layout")
+        } else {
+            LayoutNotice.restorationFailed(on: screen)
+            Logger.log("layout interrupted — original geometry could not be fully restored", subsystem: "layout")
+        }
         return false
     }
     /// True means accepted; animated requests verify/adapt final geometry on completion.
     @discardableResult
     static func apply(windows: [AXUIElement], frames: [CGRect], duration: TimeInterval, animated: Bool,
-                      screenHeight: CGFloat, plan: WindowLayoutPlanner.Plan? = nil, screen: CGRect = .zero) -> Bool {
+                      screenHeight: CGFloat, plan: WindowLayoutPlanner.Plan? = nil, screen: CGRect = .zero,
+                      avoiding reserved: [CGRect]? = nil, onInsufficientSpace: (() -> Void)? = nil) -> Bool {
         assert(Thread.isMainThread)
         guard windows.count == frames.count, !windows.isEmpty else { return false }
         cancelOverlapping(windows)
         let originals = windows.compactMap { AXWindowOps.frame($0) }
-        guard originals.count == windows.count,
-              let targets = constrainedFrames(windows: windows, requested: frames, plan: plan, screen: screen) else { return false }
+        guard originals.count == windows.count else { return false }
+        let usable = screen.isEmpty ? WindowRuntime.usableScreen(containing: originals[0]) : screen
+        let obstacles = reserved ?? FloatingWindowCollector.frames(on: usable, excluding: windows)
+        let reportFailure: () -> Void = {
+            guard !obstacles.isEmpty else { return }
+            if let onInsufficientSpace { onInsufficientSpace() }
+            else { LayoutNotice.notEnoughSpace(on: usable) }
+        }
+        guard let targets = constrainedFrames(windows: windows, requested: frames, plan: plan, screen: usable,
+            avoiding: obstacles) else { reportFailure(); return false }
         guard !changedIndices(originals: originals, targets: targets).isEmpty else { return true }
         var prepared = Set<pid_t>()
         for window in windows {
@@ -79,14 +121,16 @@ enum LayoutMotion {
             if prepared.insert(pid).inserted { AXWindowOps.disableEnhancedUserInterface(owning: window) }
         }
         guard shouldAnimate(requested: animated, reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion) else {
-            return finish(windows: windows, targets: targets, originals: originals, plan: plan, screen: screen)
+            return finish(windows: windows, targets: targets, originals: originals, plan: plan, screen: usable,
+                obstacles: obstacles, reportFailure: reportFailure)
         }
         let id = UUID()
         let animation = WindowFrameAnimation(originals: originals, targets: targets,
             duration: min(0.35, max(0.10, duration)), startedAt: ProcessInfo.processInfo.systemUptime,
             write: { write(windows, frames: $0) }, complete: {
                 sessions.removeValue(forKey: id)?.timer.invalidate()
-                _ = finish(windows: windows, targets: targets, originals: originals, plan: plan, screen: screen)
+                _ = finish(windows: windows, targets: targets, originals: originals, plan: plan, screen: usable,
+                    obstacles: obstacles, reportFailure: reportFailure)
             })
         let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { _ in
             animation.advance(at: ProcessInfo.processInfo.systemUptime)
