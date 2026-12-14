@@ -40,6 +40,9 @@ final class AutoLayoutWatcher {
     /// Candidate new window IDs waiting to prove they are stable.
     private var pendingAdded: Set<CGWindowID> = []
     private var pendingAddedSince: Date?
+    /// Same window set was just tiled. Ignore the echo of our own move.
+    private var lastAppliedIDs: Set<CGWindowID> = []
+    private var lastAppliedAt: Date = .distantPast
 
     /// Ignore auto-layout for this long after a gesture commit (avoids fighting
     /// the user mid-snap).
@@ -61,6 +64,8 @@ final class AutoLayoutWatcher {
         pendingRemoved = []
         pendingAdded = []
         pendingAddedSince = nil
+        lastAppliedIDs = []
+        lastAppliedAt = .distantPast
         isPrimed = true
         timer?.invalidate()
         let t = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
@@ -82,6 +87,8 @@ final class AutoLayoutWatcher {
         pendingRemoved = []
         pendingAdded = []
         pendingAddedSince = nil
+        lastAppliedIDs = []
+        lastAppliedAt = .distantPast
     }
 
     func suspendBriefly() {
@@ -153,8 +160,11 @@ final class AutoLayoutWatcher {
         // Remember membership separately from z-order. Focus alone is not a layout event.
         knownWindowIDs = ids
 
+        // Only the newcomer's own motion delays the tile. Movement of windows
+        // already on the desk used to reset this timer forever.
         if pendingAddedSince != nil, snapshot.contains(where: { current in
-            guard let old = previous.first(where: { $0.id == current.id }) else { return false }
+            guard pendingAdded.contains(current.id),
+                  let old = previous.first(where: { $0.id == current.id }) else { return false }
             return !WindowServerList.framesMatch(old.axBounds, current.axBounds, tolerance: 12)
         }) {
             pendingAddedSince = now
@@ -189,7 +199,7 @@ final class AutoLayoutWatcher {
 
         // CG can report a restored window before AX exposes its handle. Keep
         // the event pending until every candidate resolves, but bound retries.
-        let complete = tryTile(snapshot, requiringNewIDs: pendingAdded)
+        let complete = tryTile(snapshot, requiringNewIDs: pendingAdded, at: now)
         if complete || now.timeIntervalSince(since) >= 2.5 {
             if !complete { Logger.log("auto-layout abandoned — AX windows not ready", subsystem: "layout") }
             pendingAdded = []
@@ -208,7 +218,7 @@ final class AutoLayoutWatcher {
         return windows.filter(AXWindowOps.isStandardWindow).count
     }
 
-    private func tryTile(_ snapshot: [Entry], requiringNewIDs newIDs: Set<CGWindowID>) -> Bool {
+    private func tryTile(_ snapshot: [Entry], requiringNewIDs newIDs: Set<CGWindowID>, at now: Date) -> Bool {
         // Anchor the screen to a newly appeared window so we only retile that display.
         let removedScreen = pendingRemoved.first.map {
             screenProvider?($0.axBounds) ?? WindowRuntime.usableScreen(containing: $0.axBounds)
@@ -228,12 +238,23 @@ final class AutoLayoutWatcher {
         let resolution = resolutionProvider?(snapshot, screen) ?? resolveTileable(from: snapshot, on: screen)
         guard resolution.unresolvedIDs.isEmpty else { return false }
         let resolved = resolution.windows.sorted { $0.entry.id < $1.entry.id }
-        guard (1...AutoLayoutEngine.maxTileCount).contains(resolved.count) else { return true }
+        // One window stays where it is. Fullscreen of a lone survivor is only
+        // the explicit minimize gesture, not a window-list flicker.
+        guard (2...AutoLayoutEngine.maxTileCount).contains(resolved.count) else {
+            if resolved.count == 1 {
+                Logger.log("auto-layout skip — single window stays put", subsystem: "layout")
+            }
+            return true
+        }
 
         // At least one settled new ID must still be among the tileable set.
         let resolvedIDs = Set(resolved.map(\.entry.id))
         guard newIDs.isEmpty || !newIDs.isDisjoint(with: resolvedIDs) else {
             Logger.log("auto-layout skip — newcomer not tileable", subsystem: "layout")
+            return true
+        }
+        if resolvedIDs == lastAppliedIDs, now.timeIntervalSince(lastAppliedAt) < 2.5 {
+            Logger.log("auto-layout skip — same windows just tiled", subsystem: "layout")
             return true
         }
 
@@ -247,7 +268,7 @@ final class AutoLayoutWatcher {
         let proposed = spatial
             ? WindowLayoutPlanner.frames(plan: .spatial(currentFrames),
                 minimumSizes: resolved.map { AXWindowOps.minimumSize(for: $0.window) }, in: screen, gap: gap)
-            : AutoLayoutEngine.frames(for: resolved.count, in: screen, gap: gap)
+            : AutoLayoutEngine.frames(for: resolved.count, in: screen, gap: gap, centerX: WindowRuntime.tileCenterX(for: screen))
         guard let frames = proposed,
               frames.count == resolved.count
         else { return true }
@@ -266,6 +287,8 @@ final class AutoLayoutWatcher {
         // Geometry, not focus order, owns slot assignment.
         let windows = ordered.map(\.window)
         Logger.log("auto-layout tile count=\(windows.count)", subsystem: "layout")
+        lastAppliedIDs = resolvedIDs
+        lastAppliedAt = now
         onApply?(Array(windows), frames, screen)
         suspendBriefly()
         return true

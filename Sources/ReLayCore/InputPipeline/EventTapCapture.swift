@@ -43,6 +43,8 @@ final class EventTapCapture {
     private var isRunning = false
     private var titleBarGestureActive = false
     private var edgeResizeListening = false
+    private var lastRejectLog: TimeInterval = 0
+    private var suppressedRejects = 0
 
     func start() throws {
         guard AXIsProcessTrusted() else {
@@ -149,7 +151,7 @@ final class EventTapCapture {
             // A duplicate began mid-gesture would zero the reducer — ignore it.
             if titleBarGestureActive { return }
             guard TitleBarHitTest.isGestureAllowed(at: location) else {
-                Logger.log("scroll began rejected at (\(Int(location.x)),\(Int(location.y)))", subsystem: "input")
+                noteRejectedScroll(at: location)
                 return
             }
             titleBarGestureActive = true
@@ -171,6 +173,20 @@ final class EventTapCapture {
             phase: phase,
             location: location
         ))
+    }
+
+    /// Content scrolls are the common case. One line every couple of seconds is enough to diagnose a miss.
+    private func noteRejectedScroll(at location: CGPoint) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastRejectLog < 2 {
+            suppressedRejects += 1
+            return
+        }
+        let extra = suppressedRejects
+        suppressedRejects = 0
+        lastRejectLog = now
+        let suffix = extra > 0 ? " (+\(extra) similar)" : ""
+        Logger.log("scroll began rejected at (\(Int(location.x)),\(Int(location.y)))\(suffix)", subsystem: "input")
     }
 
     /// Map trackpad scroll phases from CGEvent fields, with NSEvent fallback.

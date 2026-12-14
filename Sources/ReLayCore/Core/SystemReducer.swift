@@ -33,6 +33,7 @@ struct Input {
     let window:      AXUIElement?
     let screenFrame: CGRect
     let startFrame:  CGRect
+    let centerX: CGFloat?
     /// Center layout is only offered when this window is alone on the screen.
     let allowCenter: Bool
 
@@ -43,7 +44,8 @@ struct Input {
         window: AXUIElement?,
         screenFrame: CGRect,
         startFrame: CGRect,
-        allowCenter: Bool = true
+        allowCenter: Bool = true,
+        centerX: CGFloat? = nil
     ) {
         self.dx = dx
         self.dy = dy
@@ -52,6 +54,7 @@ struct Input {
         self.screenFrame = screenFrame
         self.startFrame = startFrame
         self.allowCenter = allowCenter
+        self.centerX = centerX
     }
 }
 
@@ -180,7 +183,7 @@ private func updateSnapPreview(_ s: State, input: Input, config: Config) -> Stat
     // End frame only — WindowRuntime interpolates once using `progress`.
     out.targetFrame = nextLayout == .floating && !out.floatingFrame.isEmpty
         ? out.floatingFrame
-        : LayoutFrameResolver.frame(for: nextLayout, in: input.screenFrame, gap: config.layoutGap)
+        : LayoutFrameResolver.frame(for: nextLayout, in: input.screenFrame, gap: config.layoutGap, centerX: input.centerX)
     return out
 }
 
@@ -194,7 +197,7 @@ private func commitSnap(_ s: State, input: Input, config: Config) -> State {
     out.layout       = nextLayout
     out.targetFrame  = nextLayout == .floating && !out.floatingFrame.isEmpty
         ? out.floatingFrame
-        : LayoutFrameResolver.frame(for: nextLayout, in: input.screenFrame, gap: config.layoutGap)
+        : LayoutFrameResolver.frame(for: nextLayout, in: input.screenFrame, gap: config.layoutGap, centerX: input.centerX)
     out.progress     = 1
     out.hasCommitted = true
     return out

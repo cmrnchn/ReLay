@@ -45,7 +45,11 @@ final class EdgeResizeCoordinator {
         let detectGap = max(gap, LinkedResize.defaultGap)
 
         let completeOrder = WindowServerList.onScreenOrder(normalLayerOnly: false)
-            .filter { WindowEligibility.isTileableApp(pid: $0.pid) }
+            .filter { entry in
+                guard WindowEligibility.isMovableApp(pid: entry.pid) else { return false }
+                let screen = WindowRuntime.usableScreen(containing: entry.bounds)
+                return screen == .zero || !WindowEligibility.isInsetOverlay(entry.bounds, on: screen)
+            }
         let order = completeOrder.filter { $0.layer == 0 }
         guard let hit = WindowServerList.linkedResizeTarget(
                 at: location, in: completeOrder, slack: LinkedResize.edgeThickness
@@ -175,7 +179,8 @@ final class EdgeResizeCoordinator {
                 minSize: session.minSize
             ) else { continue }
             if framesNearlyEqual(next, session.others[i].lastWritten) { continue }
-            if AXWindowOps.setFrame(session.others[i].window, next, prepareApp: false) {
+            if AXWindowOps.setFrame(session.others[i].window, next, prepareApp: false,
+                                    knownBefore: session.others[i].lastWritten) {
                 session.others[i].lastWritten = next
                 wrote = true
             }
@@ -274,7 +279,8 @@ final class EdgeResizeCoordinator {
         for i in session.others.indices {
             let next = nextFrames[session.others[i].index]
             if framesNearlyEqual(next, session.others[i].lastWritten) { continue }
-            if AXWindowOps.setFrame(session.others[i].window, next, prepareApp: false) {
+            if AXWindowOps.setFrame(session.others[i].window, next, prepareApp: false,
+                                    knownBefore: session.others[i].lastWritten) {
                 session.others[i].lastWritten = next
                 wrote = true
             }

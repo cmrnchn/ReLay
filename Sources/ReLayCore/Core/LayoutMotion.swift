@@ -22,6 +22,8 @@ enum LayoutMotion {
     }
     private static var sessions: [UUID: Session] = [:]
 
+    static var isAnimating: Bool { !sessions.isEmpty }
+
     static func cancelAnimations() {
         for session in sessions.values { session.timer.invalidate(); session.animation.cancel() }
         sessions.removeAll()
@@ -53,7 +55,7 @@ enum LayoutMotion {
         }
         if let plan {
             return WindowLayoutPlanner.frames(plan: plan, minimumSizes: minima, maximumSizes: maxima,
-                fallbackFrames: windows.compactMap { AXWindowOps.frame($0) }, in: screen, gap: ReLaySettings.layoutPadding)
+                fallbackFrames: windows.compactMap { AXWindowOps.frame($0) }, in: screen, gap: ReLaySettings.layoutPadding, centerX: WindowRuntime.tileCenterX(for: screen))
         }
         if zip(zip(requested, minima), maxima).allSatisfy({ pair, maximum in
             pair.0.width >= pair.1.width && pair.0.height >= pair.1.height
@@ -63,19 +65,46 @@ enum LayoutMotion {
         return WindowLayoutPlanner.frames(plan: .spatial(requested), minimumSizes: minima, maximumSizes: maxima,
                                            in: screen, gap: ReLaySettings.layoutPadding)
     }
-    private static func write(_ windows: [AXUIElement], frames: [CGRect]) -> Bool {
-        for (window, target) in zip(windows, frames) {
-            let current = AXWindowOps.frame(window)
-            if let current, WindowServerList.framesMatch(current, target, tolerance: 1) { continue }
-            if !AXWindowOps.setFrame(window, target, prepareApp: false, knownBefore: current) { return false }
+    private static func write(_ windows: [AXUIElement], frames: [CGRect], confirmServer: Bool = false,
+                              boundIDs: [CGWindowID?] = [], knownBefore: [CGRect] = [],
+                              verify: Bool = true) -> Bool {
+        for (index, pair) in zip(windows, frames).enumerated() {
+            let window = pair.0
+            let target = pair.1
+            let hinted: CGRect? = index < knownBefore.count ? knownBefore[index] : nil
+            let current = hinted ?? AXWindowOps.frame(window)
+            let bound = index < boundIDs.count ? boundIDs[index] : nil
+            if let current, WindowServerList.framesMatch(current, target, tolerance: 1) {
+                if confirmServer, !serverConfirms(bound: bound, target: target, accessibility: current) { return false }
+                continue
+            }
+            if !AXWindowOps.setFrame(window, target, prepareApp: false, knownBefore: current, verify: verify) {
+                return false
+            }
+            if confirmServer, let actual = AXWindowOps.frame(window),
+               !serverConfirms(bound: bound, target: target, accessibility: actual) { return false }
         }
         return true
     }
+
+    /// `bound` is the window-server id captured before the snap, so a later
+    /// Accessibility lie cannot hide a window that never moved.
+    private static func serverConfirms(bound: CGWindowID?, target: CGRect, accessibility: CGRect) -> Bool {
+        let server = bound.flatMap { WindowServerList.entry(id: $0)?.bounds }
+        let landed = WindowServerList.serverWriteLanded(requested: target, accessibility: accessibility, server: server)
+        if !landed, let server {
+            Logger.log(
+                "window server kept \(Int(server.width))×\(Int(server.height)) at (\(Int(server.minX)),\(Int(server.minY))) instead of \(Int(target.width))×\(Int(target.height)) at (\(Int(target.minX)),\(Int(target.minY)))",
+                subsystem: "layout"
+            )
+        }
+        return landed
+    }
     private static func finish(windows: [AXUIElement], targets: [CGRect], originals: [CGRect], plan: WindowLayoutPlanner.Plan?, screen: CGRect,
-                               obstacles: [CGRect], reportFailure: () -> Void) -> Bool {
+                               obstacles: [CGRect], boundIDs: [CGWindowID?], reportFailure: () -> Void) -> Bool {
         var proposed = targets
         for _ in 0..<4 {
-            if write(windows, frames: proposed) { return true }
+            if write(windows, frames: proposed, confirmServer: true, boundIDs: boundIDs) { return true }
             guard let adapted = constrainedFrames(windows: windows, requested: proposed, plan: plan, screen: screen,
                 avoiding: obstacles) else { break }
             proposed = adapted
@@ -105,7 +134,15 @@ enum LayoutMotion {
         let originals = windows.compactMap { AXWindowOps.frame($0) }
         guard originals.count == windows.count else { return false }
         let usable = screen.isEmpty ? WindowRuntime.usableScreen(containing: originals[0]) : screen
-        let obstacles = reserved ?? FloatingWindowCollector.frames(on: usable, excluding: windows)
+        let boundIDs = windows.map { AXWindowOps.serverWindowID(for: $0) }
+        let movingIDs = Set(boundIDs.compactMap { $0 })
+        var obstacles = reserved ?? FloatingWindowCollector.frames(on: usable, excluding: windows)
+        if reserved == nil {
+            for frame in SnappedWindows.frames(on: usable, excluding: movingIDs)
+            where !obstacles.contains(where: { WindowServerList.framesMatch($0, frame, tolerance: 4) }) {
+                obstacles.append(frame)
+            }
+        }
         let reportFailure: () -> Void = {
             guard !obstacles.isEmpty else { return }
             if let onInsufficientSpace { onInsufficientSpace() }
@@ -113,7 +150,13 @@ enum LayoutMotion {
         }
         guard let targets = constrainedFrames(windows: windows, requested: frames, plan: plan, screen: usable,
             avoiding: obstacles) else { reportFailure(); return false }
-        guard !changedIndices(originals: originals, targets: targets).isEmpty else { return true }
+        guard !changedIndices(originals: originals, targets: targets).isEmpty else {
+            let agreed = zip(boundIDs, originals).enumerated().allSatisfy { index, pair in
+                serverConfirms(bound: pair.0, target: targets[index], accessibility: pair.1)
+            }
+            if !agreed { reportFailure() }
+            return agreed
+        }
         var prepared = Set<pid_t>()
         for window in windows {
             var pid: pid_t = 0
@@ -122,15 +165,20 @@ enum LayoutMotion {
         }
         guard shouldAnimate(requested: animated, reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion) else {
             return finish(windows: windows, targets: targets, originals: originals, plan: plan, screen: usable,
-                obstacles: obstacles, reportFailure: reportFailure)
+                obstacles: obstacles, boundIDs: boundIDs, reportFailure: reportFailure)
         }
         let id = UUID()
+        var previous = originals
         let animation = WindowFrameAnimation(originals: originals, targets: targets,
-            duration: min(0.35, max(0.10, duration)), startedAt: ProcessInfo.processInfo.systemUptime,
-            write: { write(windows, frames: $0) }, complete: {
+            duration: min(0.45, max(0.08, duration)), startedAt: ProcessInfo.processInfo.systemUptime,
+            write: { frames in
+                let ok = write(windows, frames: frames, knownBefore: previous, verify: false)
+                if ok { previous = frames }
+                return ok
+            }, complete: {
                 sessions.removeValue(forKey: id)?.timer.invalidate()
                 _ = finish(windows: windows, targets: targets, originals: originals, plan: plan, screen: usable,
-                    obstacles: obstacles, reportFailure: reportFailure)
+                    obstacles: obstacles, boundIDs: boundIDs, reportFailure: reportFailure)
             })
         let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { _ in
             animation.advance(at: ProcessInfo.processInfo.systemUptime)

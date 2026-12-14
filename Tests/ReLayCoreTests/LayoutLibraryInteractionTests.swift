@@ -127,6 +127,32 @@ final class LayoutLibraryInteractionTests: XCTestCase {
         XCTAssertNil(startedRestore, "Return belongs to the active text field, not Apply/Restore")
     }
 
+    @MainActor func testFailedFitReplacesThePreviousPreview() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var minimum = CGSize(width: 200, height: 200)
+        let window = AXUIElementCreateApplication(4242)
+        let library = LayoutLibrary(history: LayoutHistoryStore(directory: directory),
+            windowSource: { _ in [window] },
+            constraintSource: { _ in (minimum, CGSize(width: 20000, height: 20000)) })
+        library.present()
+        defer { library.dismiss() }
+        library.selectSavedLayout(SavedLayout(name: "Split", templateID: "split", slotBundleIDs: [0: "example.one"]))
+        func descendants(_ view: NSView) -> [NSView] { view.subviews.flatMap { [$0] + descendants($0) } }
+        func slotHeights() -> [CGFloat] {
+            descendants(library.window?.contentView ?? NSView()).compactMap { $0 as? LibrarySlotView }.map(\.frame.height)
+        }
+        let fitted = slotHeights()
+        XCTAssertTrue(fitted.contains { $0 < 50 }, "An empty slot in a fitting layout sits on the shelf, not in the grid")
+        minimum = CGSize(width: 100_000, height: 100_000)
+        library.assignApp("example.two", toSlot: 1)
+        let shown = slotHeights()
+        XCTAssertFalse(shown.contains { $0 < 50 }, "A layout that no longer fits must draw the current template, not the last shelf")
+        XCTAssertEqual(shown.count, 2)
+        let status = descendants(library.window?.contentView ?? NSView()).compactMap { $0 as? NSTextField }.map(\.stringValue)
+        XCTAssertTrue(status.contains { $0.localizedCaseInsensitiveContains("cannot fit") })
+    }
+
     func testAssignedSlotCanBeClearedWithoutClosingTheApp() throws {
         var removed = 0
         let info = AppInfo(id: "example.app", name: "Example", url: URL(fileURLWithPath: "/tmp/Example.app"))

@@ -151,10 +151,10 @@ final class SettingsWindowController: NSWindowController {
             ReLaySettings.Key.snapDuration: 0.10,
         ]),
         FeelPreset(label: "Smooth", values: [
-            ReLaySettings.Key.snapDuration: 0.28,
+            ReLaySettings.Key.snapDuration: 0.18,
         ]),
         FeelPreset(label: "Cinematic", values: [
-            ReLaySettings.Key.snapDuration: 0.45,
+            ReLaySettings.Key.snapDuration: 0.36,
         ]),
     ]
 
@@ -163,13 +163,13 @@ final class SettingsWindowController: NSWindowController {
             ReLaySettings.Key.lockThreshold: 35,
             ReLaySettings.Key.cancelThreshold: 45,
             ReLaySettings.Key.actionThreshold: 160,
-            ReLaySettings.Key.snapDuration: 0.35,
+            ReLaySettings.Key.snapDuration: 0.28,
         ]),
         FeelPreset(label: "Balanced", values: [
             ReLaySettings.Key.lockThreshold: 20,
             ReLaySettings.Key.cancelThreshold: 25,
             ReLaySettings.Key.actionThreshold: 100,
-            ReLaySettings.Key.snapDuration: 0.28,
+            ReLaySettings.Key.snapDuration: 0.18,
         ]),
         FeelPreset(label: "Snappy", values: [
             ReLaySettings.Key.lockThreshold: 8,
@@ -188,6 +188,7 @@ final class SettingsWindowController: NSWindowController {
     private var animationPresetControl: NSSegmentedControl?
     private var hapticsSwitch: NSSwitch?
     private var interceptionSwitch: NSSwitch?
+    private var centerSwitch: NSSwitch?
     private var previewSwitch: NSSwitch?
     private var animateSwitch: NSSwitch?
     private var statusBadge: NSTextField?
@@ -377,10 +378,10 @@ final class SettingsWindowController: NSWindowController {
     // MARK: - Panes
 
     private func generalPane() -> [NSView] {
-        let status = NSTextField(labelWithString: ReLaySettings.interceptionEnabled ? "Active" : "Paused")
+        let status = NSTextField(labelWithString: "")
         status.font = .systemFont(ofSize: 12, weight: .semibold)
-        status.textColor = ReLaySettings.interceptionEnabled ? .systemGreen : .systemOrange
         statusBadge = status
+        updateGestureStatus()
 
         let statusRow = NSStackView(views: [
             NSTextField(labelWithString: "Status"),
@@ -410,6 +411,14 @@ final class SettingsWindowController: NSWindowController {
             switchRef: { _ in }
         )
 
+        let centerRow = buildToggleRow(
+            title: "Center on Display",
+            description: "Use the physical center of the display for half-width tiles, while keeping clear of Stage Manager. Windows may have different widths.",
+            key: ReLaySettings.Key.physicalScreenCenter,
+            defaultOn: ReLaySettings.Default.physicalScreenCenter,
+            switchRef: { [weak self] sw in self?.centerSwitch = sw }
+        )
+
         let paddingRow = buildSliderRow(for: paddingSlider, index: 0)
 
         let accessibilityBtn = NSButton(title: "Open Accessibility Settings…", target: self, action: #selector(openAccessibilitySettings))
@@ -424,7 +433,7 @@ final class SettingsWindowController: NSWindowController {
             settingsCard(
                 title: "Tiling",
                 caption: "How new windows join a screen and how much air sits between tiles.",
-                rows: [autoLayoutRow, paddingRow]
+                rows: [autoLayoutRow, centerRow, paddingRow]
             ),
         ]
     }
@@ -471,7 +480,7 @@ final class SettingsWindowController: NSWindowController {
 
         let previewRow = buildToggleRow(
             title: "Show Destination Preview",
-            description: "While swiping, show a soft silhouette of where the window will land. Off by default — the old traveling ghost is gone.",
+            description: "While swiping, a thin outline marks where the window will land.",
             key: ReLaySettings.Key.snapPreviewEnabled,
             defaultOn: ReLaySettings.Default.snapPreviewEnabled,
             switchRef: { [weak self] sw in self?.previewSwitch = sw }
@@ -755,8 +764,7 @@ final class SettingsWindowController: NSWindowController {
 
     @objc private func interceptionToggled(_ sw: NSSwitch) {
         toggleChanged(sw)
-        statusBadge?.stringValue = sw.state == .on ? "Active" : "Paused"
-        statusBadge?.textColor = sw.state == .on ? .systemGreen : .systemOrange
+        updateGestureStatus()
         NotificationCenter.default.post(
             name: ReLaySettings.interceptionToggled,
             object: nil,
@@ -786,18 +794,25 @@ final class SettingsWindowController: NSWindowController {
 
         hapticsSwitch?.state = .on
         interceptionSwitch?.state = .on
+        centerSwitch?.state = .off
         previewSwitch?.state = ReLaySettings.Default.snapPreviewEnabled ? .on : .off
         animateSwitch?.state = ReLaySettings.Default.snapAnimateEnabled ? .on : .off
         presetControl?.selectedSegment = 1
         animationPresetControl?.selectedSegment = matchedAnimationPresetIndex()
-        statusBadge?.stringValue = "Active"
-        statusBadge?.textColor = .systemGreen
+        updateGestureStatus()
 
         NotificationCenter.default.post(
             name: ReLaySettings.interceptionToggled,
             object: nil,
             userInfo: ["enabled": true]
         )
+    }
+
+    private func updateGestureStatus() {
+        let enabled = ReLaySettings.interceptionEnabled
+        let trusted = AccessibilityBootstrap.isGranted()
+        statusBadge?.stringValue = !enabled ? "Paused" : (trusted ? "Enabled" : "Accessibility needed")
+        statusBadge?.textColor = enabled && trusted ? .systemGreen : .systemOrange
     }
 
     @objc private func openAccessibilitySettings() {

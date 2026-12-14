@@ -9,6 +9,7 @@ final class WindowFrameAnimation {
     let startedAt: TimeInterval
     private let write: ([CGRect]) -> Bool
     private let complete: () -> Void
+    private var lastWritten: [CGRect] = []
     private(set) var isFinished = false
 
     init(originals: [CGRect], targets: [CGRect], duration: TimeInterval, startedAt: TimeInterval,
@@ -17,36 +18,42 @@ final class WindowFrameAnimation {
         self.duration = max(0.01, duration); self.startedAt = startedAt
         self.write = write; self.complete = complete
     }
+    /// Ease-out with a short settle past the target (about 4%), then back.
+    /// Size uses the clamped value so a snap never requests a size outside the two frames.
     static func easedProgress(_ progress: CGFloat) -> CGFloat {
         let t = max(0, min(1, progress))
         if t == 0 || t == 1 { return t }
-        // Cubic Bezier (0.22, 1, 0.36, 1), solved in time rather than parameter space.
-        var lo: CGFloat = 0, hi: CGFloat = 1
-        for _ in 0..<18 {
-            let u = (lo + hi) / 2
-            let x = 3 * (1-u) * (1-u) * u * 0.22 + 3 * (1-u) * u * u * 0.36 + u*u*u
-            if x < t { lo = u } else { hi = u }
-        }
-        let u = (lo + hi) / 2
-        return 1 - (1-u) * (1-u) * (1-u)
+        let c1: CGFloat = 1.15
+        let c3 = c1 + 1
+        return 1 + c3 * pow(t - 1, 3) + c1 * pow(t - 1, 2)
     }
     static func frames(from starts: [CGRect], to ends: [CGRect], progress: CGFloat) -> [CGRect] {
         guard starts.count == ends.count else { return [] }
-        let p = easedProgress(progress)
-        if p == 0 { return starts }
-        if p == 1 { return ends }
+        let raw = easedProgress(progress)
+        if raw == 0 { return starts }
+        if raw == 1 { return ends }
+        let sizeProgress = min(1, max(0, raw))
         return zip(starts, ends).map { a, b in
-            let x = a.minX + (b.minX - a.minX) * p
-            let y = a.minY + (b.minY - a.minY) * p
-            let right = a.maxX + (b.maxX - a.maxX) * p
-            let bottom = a.maxY + (b.maxY - a.maxY) * p
-            return CGRect(x: x.rounded(), y: y.rounded(), width: (right - x).rounded(), height: (bottom - y).rounded())
+            let x = a.minX + (b.minX - a.minX) * raw
+            let y = a.minY + (b.minY - a.minY) * raw
+            let width = a.width + (b.width - a.width) * sizeProgress
+            let height = a.height + (b.height - a.height) * sizeProgress
+            return CGRect(x: x.rounded(), y: y.rounded(), width: width.rounded(), height: height.rounded())
         }
     }
     func advance(at time: TimeInterval) {
         guard !isFinished else { return }
         let progress = CGFloat(max(0, min(1, (time - startedAt) / duration)))
-        if !write(Self.frames(from: originals, to: targets, progress: progress)) || progress >= 1 {
+        let next = Self.frames(from: originals, to: targets, progress: progress)
+        if next != lastWritten {
+            lastWritten = next
+            if !write(next) {
+                isFinished = true
+                complete()
+                return
+            }
+        }
+        if progress >= 1 {
             isFinished = true
             complete()
         }

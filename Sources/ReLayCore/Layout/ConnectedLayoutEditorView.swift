@@ -22,7 +22,12 @@ public final class ConnectedLayoutEditorView: NSView {
     private var gesture: (original: ConnectedLayout, id: Int, start: CGPoint, edges: [ConnectedLayout.Edge])?
     private var dropTarget: Int?
     private var didDrag = false
-    private var frameCache: [Int: CGRect]?
+    private struct Placement {
+        var preview: [Int: CGRect]
+        var screen: [Int: CGRect]
+        var fitted: Bool
+    }
+    private var placementCache: Placement?
 
     public override var isFlipped: Bool { true }
     public override var acceptsFirstResponder: Bool { true }
@@ -51,7 +56,7 @@ public final class ConnectedLayoutEditorView: NSView {
         clearButton.action = #selector(clearSelectedApp)
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
-        setAccessibilityLabel("Connected layout editor. Select a block; drag its body to swap, or its handles to resize. Preview only.")
+        setAccessibilityLabel("Connected layout editor. Select a block; drag its body to swap, or an edge to resize. Arrow keys nudge the shared edge. Preview only.")
         registerForDraggedTypes([Self.appType])
         refresh()
     }
@@ -83,37 +88,56 @@ public final class ConnectedLayoutEditorView: NSView {
         return CGRect(x: area.midX - size.width / 2, y: area.midY - size.height / 2, width: size.width, height: size.height)
     }
     private var tileFrames: [Int: CGRect] {
-        if let frameCache { return frameCache }
-        let mapped = previewFrames(for: draft)
-        frameCache = mapped
-        return mapped
+        if let placementCache { return placementCache.preview }
+        let placement = placement(for: draft)
+        placementCache = placement
+        return placement.preview
     }
-    private func previewFrames(for layout: ConnectedLayout) -> [Int: CGRect] {
-        guard hasScreen, canvas.width > 0, canvas.height > 0 else { return [:] }
+    private func placement(for layout: ConnectedLayout) -> Placement {
+        guard hasScreen, canvas.width > 0, canvas.height > 0 else { return Placement(preview: [:], screen: [:], fitted: false) }
+        let fitted = layout.frames(in: screen, minimums: minimums, maximums: maximums, gap: gap)
         let fallback = Dictionary(uniqueKeysWithValues: layout.blockIDs.map { ($0, CGSize(width: 0.001, height: 0.001)) })
-        let frames = layout.frames(in: screen, minimums: minimums, maximums: maximums, gap: gap)
-            ?? layout.frames(in: screen, minimums: fallback, maximums: [:], gap: gap) ?? [:]
-        let mapped = frames.mapValues { rect in
+        let used = fitted ?? layout.frames(in: screen, minimums: fallback, maximums: [:], gap: gap) ?? [:]
+        let preview = used.mapValues { rect in
             CGRect(x: canvas.minX + rect.minX / screenSize.width * canvas.width,
                    y: canvas.minY + rect.minY / screenSize.height * canvas.height,
                    width: rect.width / screenSize.width * canvas.width,
                    height: rect.height / screenSize.height * canvas.height)
         }
-        return mapped
+        return Placement(preview: preview, screen: used, fitted: fitted != nil)
+    }
+    private func previewFrames(for layout: ConnectedLayout) -> [Int: CGRect] {
+        placement(for: layout).preview
+    }
+    private func blockIsUndersized(_ id: Int, _ current: Placement) -> Bool {
+        guard !current.fitted, let frame = current.screen[id], let minimum = minimums[id] else { return false }
+        return frame.width + 0.5 < minimum.width || frame.height + 0.5 < minimum.height
+    }
+    private func sizeText(_ id: Int, _ frames: [Int: CGRect]) -> String? {
+        guard let frame = frames[id], frame.width.isFinite, frame.height.isFinite, frame.width > 0, frame.height > 0 else { return nil }
+        return "\(Int(frame.width.rounded())) × \(Int(frame.height.rounded()))"
     }
     private func block(at point: CGPoint) -> Int? { draft.blockIDs.first { tileFrames[$0]?.contains(point) == true } }
     private func refresh() {
-        frameCache = nil
+        placementCache = nil
         if !draft.blockIDs.contains(selectedBlockID) { selectedBlockID = draft.blockIDs.first ?? 0 }
         addButton.isEnabled = interactionEnabled && draft.blockIDs.count < 6
         removeButton.isEnabled = interactionEnabled && draft.blockIDs.count > 1
         clearButton.isEnabled = interactionEnabled && assignments[selectedBlockID] != nil
         setAccessibilityHelp(statusHint)
         needsDisplay = true
+        window?.invalidateCursorRects(for: self)
     }
     private func adopt(_ candidate: ConnectedLayout) {
         guard interactionEnabled else { return }
-        guard candidate != draft, valid(candidate) else { return }
+        guard valid(candidate) else { return }
+        if candidate == draft {
+            if rejectionMessage != nil {
+                rejectionMessage = nil
+                refresh()
+            }
+            return
+        }
         draft = candidate
         rejectionMessage = nil
         refresh()
@@ -143,63 +167,118 @@ public final class ConnectedLayoutEditorView: NSView {
     }
     public override func layout() {
         super.layout()
-        frameCache = nil
+        placementCache = nil
         let width = max(0, min(100, (bounds.width - 40) / 3))
         for (index, button) in [addButton, removeButton, clearButton].enumerated() {
             button.frame = CGRect(x: 12 + CGFloat(index) * (width + 8), y: 10, width: width, height: 28)
         }
         needsDisplay = true
+        window?.invalidateCursorRects(for: self)
     }
     private var statusHint: String {
-        rejectionMessage ?? (valid(draft) ? "Drag blocks to swap • Drag handles to resize • Drop an app" : "Doesn’t fit this screen. Resize blocks, remove one, or choose smaller apps.")
+        if let rejectionMessage { return rejectionMessage }
+        let current = placement(for: draft)
+        guard current.fitted else { return "Doesn’t fit this screen. Resize blocks, remove one, or choose smaller apps." }
+        let size = sizeText(selectedBlockID, current.screen).map { "\($0) · " } ?? ""
+        return size + "Drag blocks to swap • Drag edges to resize • Drop an app"
     }
     public override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
-        (statusHint as NSString).draw(in: CGRect(x: 16, y: 46, width: max(0, bounds.width - 32), height: 28), withAttributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: valid(draft) && rejectionMessage == nil ? NSColor.secondaryLabelColor : NSColor.systemOrange])
+        let hintStyle = NSMutableParagraphStyle()
+        hintStyle.lineBreakMode = .byWordWrapping
+        let current = placement(for: draft)
+        placementCache = current
+        let hintColor = current.fitted && rejectionMessage == nil ? NSColor.secondaryLabelColor : NSColor.systemOrange
+        (statusHint as NSString).draw(in: CGRect(x: 16, y: 44, width: max(0, bounds.width - 32), height: 30), withAttributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: hintColor, .paragraphStyle: hintStyle])
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
+        style.lineBreakMode = .byTruncatingTail
         for id in draft.blockIDs {
-            guard let rect = tileFrames[id] else { continue }
+            guard let rect = current.preview[id] else { continue }
+            let undersized = blockIsUndersized(id, current)
             let path = NSBezierPath(roundedRect: rect.insetBy(dx: 2, dy: 2), xRadius: 7, yRadius: 7)
             (dropTarget == id ? NSColor.controlAccentColor.withAlphaComponent(0.25) : NSColor.controlBackgroundColor).setFill()
             path.fill()
-            (selectedBlockID == id ? NSColor.controlAccentColor : NSColor.separatorColor).setStroke()
-            path.lineWidth = selectedBlockID == id ? 2 : 1
+            let stroke = undersized ? NSColor.systemOrange : (selectedBlockID == id ? NSColor.controlAccentColor : NSColor.separatorColor)
+            stroke.setStroke()
+            path.lineWidth = selectedBlockID == id || undersized ? 2 : 1
             path.stroke()
             let app = assignments[id].flatMap { appLibrary.app(bundleID: $0) }
             let text = app?.name ?? assignments[id] ?? "Drop an app"
             if let icon = app?.icon, rect.width > 48, rect.height > 64 {
                 icon.draw(in: CGRect(x: rect.midX - 14, y: rect.midY - 30, width: 28, height: 28), from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
             }
-            let style = NSMutableParagraphStyle()
-            style.alignment = .center
-            style.lineBreakMode = .byTruncatingTail
             (text as NSString).draw(in: CGRect(x: rect.minX + 10, y: rect.midY + 3, width: max(0, rect.width - 20), height: 20), withAttributes: [.font: NSFont.systemFont(ofSize: 12), .foregroundColor: NSColor.labelColor, .paragraphStyle: style])
+            if let size = sizeText(id, current.screen), rect.width > 56, rect.height > 48 {
+                (size as NSString).draw(in: CGRect(x: rect.minX + 8, y: rect.maxY - 22, width: max(0, rect.width - 16), height: 16), withAttributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium), .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: style])
+            }
             if selectedBlockID == id {
                 NSColor.controlAccentColor.setFill()
                 for point in handlePoints(rect) { NSBezierPath(ovalIn: CGRect(x: point.x - 3, y: point.y - 3, width: 6, height: 6)).fill() }
             }
         }
     }
+    public override func resetCursorRects() {
+        super.resetCursorRects()
+        let slop: CGFloat = 6
+        for id in draft.blockIDs {
+            guard let rect = tileFrames[id], rect.width > 16, rect.height > 16 else { continue }
+            let vertical = CGFloat(max(0, rect.height - slop * 2))
+            let horizontal = CGFloat(max(0, rect.width - slop * 2))
+            addCursorRect(CGRect(x: rect.minX - slop, y: rect.minY + slop, width: slop * 2, height: vertical), cursor: .resizeLeftRight)
+            addCursorRect(CGRect(x: rect.maxX - slop, y: rect.minY + slop, width: slop * 2, height: vertical), cursor: .resizeLeftRight)
+            addCursorRect(CGRect(x: rect.minX + slop, y: rect.minY - slop, width: horizontal, height: slop * 2), cursor: .resizeUpDown)
+            addCursorRect(CGRect(x: rect.minX + slop, y: rect.maxY - slop, width: horizontal, height: slop * 2), cursor: .resizeUpDown)
+        }
+    }
     private func handlePoints(_ r: CGRect) -> [CGPoint] {
         [CGPoint(x: r.minX, y: r.minY), CGPoint(x: r.midX, y: r.minY), CGPoint(x: r.maxX, y: r.minY), CGPoint(x: r.minX, y: r.midY), CGPoint(x: r.maxX, y: r.midY), CGPoint(x: r.minX, y: r.maxY), CGPoint(x: r.midX, y: r.maxY), CGPoint(x: r.maxX, y: r.maxY)]
+    }
+    /// An edge within 8 points starts a resize. A closer edge wins; a tie keeps the selected block.
+    private func resizeTarget(at point: CGPoint) -> (id: Int, edges: [ConnectedLayout.Edge])? {
+        let slop: CGFloat = 8
+        struct Hit { var id: Int; var edges: [ConnectedLayout.Edge]; var distance: CGFloat }
+        var hits: [Hit] = []
+        for id in draft.blockIDs {
+            guard let rect = tileFrames[id] else { continue }
+            let left = abs(point.x - rect.minX), right = abs(point.x - rect.maxX)
+            let top = abs(point.y - rect.minY), bottom = abs(point.y - rect.maxY)
+            let besideX = point.y >= rect.minY - slop && point.y <= rect.maxY + slop
+            let besideY = point.x >= rect.minX - slop && point.x <= rect.maxX + slop
+            var edges: [ConnectedLayout.Edge] = []
+            if besideX, left <= slop, left <= right { edges.append(.left) }
+            else if besideX, right <= slop { edges.append(.right) }
+            if besideY, top <= slop, top <= bottom { edges.append(.top) }
+            else if besideY, bottom <= slop { edges.append(.bottom) }
+            guard !edges.isEmpty else { continue }
+            let distance = edges.map { edge -> CGFloat in
+                switch edge {
+                case .left: return left
+                case .right: return right
+                case .top: return top
+                case .bottom: return bottom
+                }
+            }.max() ?? 0
+            hits.append(Hit(id: id, edges: edges, distance: distance))
+        }
+        guard var best = hits.first else { return nil }
+        for hit in hits.dropFirst() {
+            let closer = hit.distance + 0.5 < best.distance
+            let tie = abs(hit.distance - best.distance) <= 0.5
+            if closer || (tie && hit.id == selectedBlockID && best.id != selectedBlockID) {
+                best = hit
+            }
+        }
+        return (best.id, best.edges)
     }
     public override func mouseDown(with event: NSEvent) {
         guard interactionEnabled else { return }
         let point = convert(event.locationInWindow, from: nil)
-        let frames = tileFrames
-        let handleID = draft.blockIDs.first { id in
-            guard id == selectedBlockID, let r = frames[id] else { return false }
-            return handlePoints(r).contains { hypot($0.x - point.x, $0.y - point.y) <= 9 }
-        }
-        guard let id = handleID ?? block(at: point), let rect = frames[id] else { return }
+        let target = resizeTarget(at: point)
+        guard let id = target?.id ?? block(at: point) else { return }
         selectedBlockID = id
-        var edges: [ConnectedLayout.Edge] = []
-        if handleID != nil {
-            if abs(point.x - rect.minX) <= 9 { edges.append(.left) }
-            else if abs(point.x - rect.maxX) <= 9 { edges.append(.right) }
-            if abs(point.y - rect.minY) <= 9 { edges.append(.top) }
-            else if abs(point.y - rect.maxY) <= 9 { edges.append(.bottom) }
-        }
-        gesture = (draft, id, point, edges)
+        rejectionMessage = nil
+        gesture = (draft, id, point, target?.edges ?? [])
         didDrag = false
         window?.makeFirstResponder(self)
         refresh()
@@ -241,8 +320,39 @@ public final class ConnectedLayoutEditorView: NSView {
     }
     public override func keyDown(with event: NSEvent) {
         // Escape belongs to the enclosing Library, not this preview.
-        if event.keyCode == 53 { nextResponder?.keyDown(with: event) }
-        else { super.keyDown(with: event) }
+        if event.keyCode == 53 { nextResponder?.keyDown(with: event); return }
+        switch event.keyCode {
+        case 51, 117: removeSelectedBlock()
+        case 123: nudge(horizontal: true, positive: false)
+        case 124: nudge(horizontal: true, positive: true)
+        case 125: nudge(horizontal: false, positive: true)
+        case 126: nudge(horizontal: false, positive: false)
+        default: super.keyDown(with: event)
+        }
+    }
+    /// Moves the selected block’s shared edge. The outer edge is tried first, then the opposite edge.
+    private func nudge(horizontal: Bool, positive: Bool) {
+        guard interactionEnabled,
+              let frames = draft.frames(in: screen, minimums: minimums, maximums: maximums, gap: gap),
+              let leaf = frames[selectedBlockID] else { return }
+        let delta: CGFloat = positive ? 24 : -24
+        let primary: ConnectedLayout.Edge = horizontal ? (positive ? .right : .left) : (positive ? .bottom : .top)
+        let secondary: ConnectedLayout.Edge = horizontal ? (positive ? .left : .right) : (positive ? .top : .bottom)
+        if resize(primary, leaf: leaf, delta: delta) { return }
+        _ = resize(secondary, leaf: leaf, delta: delta)
+    }
+    private func resize(_ edge: ConnectedLayout.Edge, leaf: CGRect, delta: CGFloat) -> Bool {
+        let point: CGPoint
+        switch edge {
+        case .left: point = CGPoint(x: leaf.minX + delta, y: leaf.midY)
+        case .right: point = CGPoint(x: leaf.maxX + delta, y: leaf.midY)
+        case .top: point = CGPoint(x: leaf.midX, y: leaf.minY + delta)
+        case .bottom: point = CGPoint(x: leaf.midX, y: leaf.maxY + delta)
+        }
+        var candidate = draft
+        guard candidate.resize(blockID: selectedBlockID, edge: edge, to: point, in: screen, minimums: minimums, maximums: maximums, gap: gap) else { return false }
+        adopt(candidate)
+        return true
     }
     public override func menu(for event: NSEvent) -> NSMenu? {
         guard let id = block(at: convert(event.locationInWindow, from: nil)) else { return nil }

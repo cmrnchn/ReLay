@@ -34,11 +34,11 @@ final class AutoLayoutWatcherTests: XCTestCase {
         snapshot = [a]
         watcher.tick(at: now)
         watcher.tick(at: now.addingTimeInterval(0.8))
-        XCTAssertEqual(applies, 1)
+        XCTAssertEqual(applies, 0, "The last window stays where it is")
         snapshot = [a, c]
         watcher.tick(at: now.addingTimeInterval(2))
         watcher.tick(at: now.addingTimeInterval(2.8))
-        XCTAssertEqual(applies, 1, "Hidden stage returning is not a Dock restore")
+        XCTAssertEqual(applies, 0, "Hidden stage returning is not a Dock restore")
     }
 
     func testRestoreMakesRoomEvenWhenSurvivorWasAlreadyFullscreen() {
@@ -169,11 +169,24 @@ final class AutoLayoutWatcherTests: XCTestCase {
         snapshot.removeLast()
         watcher.tick(at: now)
         watcher.tick(at: now.addingTimeInterval(0.8))
-        XCTAssertEqual(applies, 1)
+        XCTAssertEqual(applies, 0, "Minimizing down to one window does not fullscreen the survivor")
         snapshot = pair
         watcher.tick(at: now.addingTimeInterval(2))
         watcher.tick(at: now.addingTimeInterval(2.8))
-        XCTAssertEqual(applies, 2, "Restore from Dock must make space, unlike a hidden stage returning")
+        XCTAssertEqual(applies, 1, "Restore from Dock must make space, unlike a hidden stage returning")
+    }
+
+    func testSingleWindowArrivalDoesNotFillTheScreen() {
+        var snapshot: [AutoLayoutWatcher.Entry] = []
+        let watcher = configured { snapshot }
+        var applies = 0
+        watcher.start { _, _, _ in applies += 1 }
+        defer { watcher.stop() }
+        let now = Date()
+        snapshot = [entry(1, x: 100)]
+        watcher.tick(at: now)
+        watcher.tick(at: now.addingTimeInterval(0.8))
+        XCTAssertEqual(applies, 0)
     }
 
     func testLayoutWaitsForStageGeometryToStopMoving() {

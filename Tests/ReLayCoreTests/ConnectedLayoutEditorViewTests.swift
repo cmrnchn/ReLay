@@ -116,4 +116,78 @@ final class ConnectedLayoutEditorViewTests: XCTestCase {
         let changed = try XCTUnwrap(view.draft.frames(in: CGRect(x: 0, y: 0, width: 1200, height: 800), gap: 8)?[0])
         XCTAssertGreaterThan(changed.width, original.width, "A fixed outer top edge must not veto the shared right edge")
     }
+
+    func testSelectionReportsBlockSize() {
+        let view = editor()
+        XCTAssertTrue(view.accessibilityHelp()?.contains("596 × 800") == true)
+    }
+
+    func testDeleteRemovesSelectedBlockAndStopsAtOne() {
+        var changes = 0
+        let view = editor(onChange: { _ in changes += 1 })
+        view.keyDown(with: key(51))
+        XCTAssertEqual(view.draft.blockIDs.count, 1)
+        XCTAssertEqual(changes, 1)
+        view.keyDown(with: key(51))
+        XCTAssertEqual(view.draft.blockIDs.count, 1)
+        XCTAssertEqual(changes, 1)
+    }
+
+    func testArrowKeyNudgesTheSharedEdge() throws {
+        let view = editor()
+        let bounds = CGRect(x: 0, y: 0, width: 1200, height: 800)
+        let before = try XCTUnwrap(view.draft.frames(in: bounds, gap: 8)?[0]?.width)
+        view.keyDown(with: key(124))
+        let after = try XCTUnwrap(view.draft.frames(in: bounds, gap: 8)?[0]?.width)
+        XCTAssertEqual(after, before + 24, accuracy: 0.01)
+    }
+
+    func testUnselectedEdgeResizesThatBlockInsteadOfSwapping() throws {
+        let view = editor(layout: ConnectedLayout(count: 3))
+        let bounds = CGRect(x: 0, y: 0, width: 1200, height: 800)
+        let before = try XCTUnwrap(view.draft.frames(in: bounds, gap: 8))
+        let block = try XCTUnwrap(before[1])
+        // Sit inside block 1, beside its right edge, clear of the selected block.
+        let screenPoint = CGPoint(x: block.maxX - 20, y: block.midY)
+        let start = view.convert(viewPoint(screenPoint), to: nil)
+        XCTAssertEqual(view.selectedBlockID, before.keys.sorted().first)
+        view.mouseDown(with: mouse(.leftMouseDown, start))
+        view.mouseDragged(with: mouse(.leftMouseDragged, CGPoint(x: start.x + 40, y: start.y)))
+        let after = try XCTUnwrap(view.draft.frames(in: bounds, gap: 8))
+        XCTAssertEqual(view.selectedBlockID, 1)
+        XCTAssertGreaterThan(try XCTUnwrap(after[1]).width, block.width)
+        XCTAssertEqual(Set(after.keys), Set(before.keys))
+    }
+
+    func testSwapMovesTheDividerSoEachAppKeepsItsMinimum() throws {
+        var layout = ConnectedLayout()
+        let bounds = CGRect(x: 0, y: 0, width: 1200, height: 800)
+        XCTAssertTrue(layout.resize(blockID: 0, edge: .right, to: CGPoint(x: 900, y: 0), in: bounds, gap: 8))
+        let minimums = [0: CGSize(width: 700, height: 100), 1: CGSize(width: 400, height: 100)]
+        let view = editor(layout: layout, minimums: minimums)
+        let frames = try XCTUnwrap(layout.frames(in: bounds, minimums: minimums, gap: 8))
+        let origin = view.convert(viewPoint(CGPoint(x: frames[0]!.midX, y: frames[0]!.midY)), to: nil)
+        let destination = view.convert(viewPoint(CGPoint(x: frames[1]!.midX, y: frames[1]!.midY)), to: nil)
+        view.mouseDown(with: mouse(.leftMouseDown, origin))
+        view.mouseDragged(with: mouse(.leftMouseDragged, destination))
+        let after = try XCTUnwrap(view.draft.frames(in: bounds, minimums: minimums, gap: 8))
+        XCTAssertNotEqual(view.draft.blockIDs, layout.blockIDs)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(after[0]).width, 700)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(after[1]).width, 400)
+    }
+
+    private func key(_ code: UInt16) -> NSEvent {
+        NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: code)!
+    }
+
+    /// Maps a top-left screen point into the 600×400 editor used by these tests.
+    private func viewPoint(_ screen: CGPoint, screenSize: CGSize = CGSize(width: 1200, height: 800)) -> CGPoint {
+        let viewSize = CGSize(width: 600, height: 400)
+        let area = CGRect(x: 16, y: 76, width: viewSize.width - 32, height: viewSize.height - 92)
+        let scale = min(area.width / screenSize.width, area.height / screenSize.height)
+        let size = CGSize(width: screenSize.width * scale, height: screenSize.height * scale)
+        let canvas = CGRect(x: area.midX - size.width / 2, y: area.midY - size.height / 2, width: size.width, height: size.height)
+        return CGPoint(x: canvas.minX + screen.x / screenSize.width * canvas.width,
+                       y: canvas.minY + screen.y / screenSize.height * canvas.height)
+    }
 }

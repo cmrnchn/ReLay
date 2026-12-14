@@ -39,6 +39,12 @@ enum WindowMutabilityPolicy {
         "com.apple.AccessibilityUIServer",
         "com.apple.UserNotificationCenter",
         "com.apple.screencaptureui",
+        // Passkey and auth sheets. They float above the app that asked for them.
+        "com.apple.LocalAuthentication.UIAgent",
+        "com.apple.SecurityAgent",
+        "com.apple.authorizationhost",
+        "com.apple.AppSSOAgent",
+        "com.apple.AuthKitUI",
     ]
 
     private static let entries: [String: WindowMutabilityProfile] = [

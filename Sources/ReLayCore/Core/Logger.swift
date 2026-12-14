@@ -8,35 +8,67 @@ public enum Logger {
         formatter.timeZone = TimeZone(secondsFromGMT: 0)
         return formatter
     }()
+    private static let queue = DispatchQueue(label: "com.cameroncohen.relay.logger", qos: .utility)
+    private static let lock = NSLock()
+    private static var pending = Data()
+    private static var flushScheduled = false
+    private static var logHandle: FileHandle?
+
+    private static var logsDirectory: URL {
+        let directory = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Logs")
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
 
     private static var crashLogURL: URL {
-        let paths = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)
-        let libraryDirectory = paths[0].appendingPathComponent("Logs")
-        try? FileManager.default.createDirectory(at: libraryDirectory, withIntermediateDirectories: true)
-        return libraryDirectory.appendingPathComponent("ReLay-Crash.log")
+        logsDirectory.appendingPathComponent("ReLay-Crash.log")
     }
 
     private static var appLogURL: URL {
-        let paths = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)
-        let libraryDirectory = paths[0].appendingPathComponent("Logs")
-        try? FileManager.default.createDirectory(at: libraryDirectory, withIntermediateDirectories: true)
-        return libraryDirectory.appendingPathComponent("ReLay.log")
+        logsDirectory.appendingPathComponent("ReLay.log")
     }
 
+    /// Formats on the caller, then writes off the main thread. Scroll rejection
+    /// used to open, seek, and close the log on every gesture.
     public static func log(_ message: String, subsystem: String) {
+        lock.lock()
         let timestamp = formatter.string(from: Date())
         let line = "[\(timestamp)] [\(subsystem)] \(message)\n"
-        FileHandle.standardOutput.write(Data(line.utf8))
-        // Menu-bar apps have no visible console — mirror to a file for diagnosis.
-        if let data = line.data(using: .utf8) {
-            if FileManager.default.fileExists(atPath: appLogURL.path),
-               let handle = try? FileHandle(forWritingTo: appLogURL) {
-                handle.seekToEndOfFile()
-                handle.write(data)
-                try? handle.close()
-            } else {
-                try? data.write(to: appLogURL)
+        let data = Data(line.utf8)
+        pending.append(data)
+        let burst = pending.count >= 48_000
+        let schedule = !flushScheduled
+        if schedule { flushScheduled = true }
+        lock.unlock()
+        if burst {
+            queue.async { drain() }
+        } else if schedule {
+            queue.asyncAfter(deadline: .now() + 0.25) { drain() }
+        }
+    }
+
+    private static func drain() {
+        while true {
+            lock.lock()
+            let data = pending
+            pending.removeAll(keepingCapacity: true)
+            if data.isEmpty {
+                flushScheduled = false
+                lock.unlock()
+                return
             }
+            lock.unlock()
+            FileHandle.standardOutput.write(data)
+            if logHandle == nil {
+                let url = appLogURL
+                if !FileManager.default.fileExists(atPath: url.path) {
+                    FileManager.default.createFile(atPath: url.path, contents: nil)
+                }
+                logHandle = try? FileHandle(forWritingTo: url)
+                logHandle?.seekToEndOfFile()
+            }
+            logHandle?.write(data)
         }
     }
 
@@ -94,7 +126,6 @@ public enum Logger {
                 try? data.write(to: crashLogURL)
             }
         }
-        log("Crash detected and saved to \(crashLogURL.path)", subsystem: "safety")
     }
 
     private static func checkPreviousCrash() {

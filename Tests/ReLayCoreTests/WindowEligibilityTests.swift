@@ -31,6 +31,31 @@ final class WindowEligibilityTests: XCTestCase {
         XCTAssertTrue(WindowEligibility.isSubstantialFrame(frame, on: screen))
     }
 
+    func testChatGPTStaysFloatingAndIsNotAutoManaged() {
+        for bundle in ["com.openai.codex", "com.openai.chat"] {
+            XCTAssertTrue(WindowEligibility.staysFloating(bundleID: bundle))
+            XCTAssertTrue(WindowEligibility.isMutableApp(bundleID: bundle),
+                          "An explicit title-bar snap or edge resize can still target ChatGPT")
+        }
+        XCTAssertFalse(WindowEligibility.staysFloating(bundleID: "com.apple.Safari"))
+        XCTAssertFalse(WindowEligibility.staysFloating(bundleID: "com.google.Chrome"))
+        XCTAssertFalse(WindowEligibility.staysFloating(bundleID: "com.google.GeminiMacOS"))
+        XCTAssertEqual(WindowMutabilityPolicy.decision(for: "com.apple.LocalAuthentication.UIAgent"), .deny)
+    }
+
+    func testPasskeyAndQuickChatFloatInsteadOfSplitting() {
+        let screen = CGRect(x: 0, y: 38, width: 1728, height: 1117)
+        let passkey = CGRect(x: 620, y: 280, width: 480, height: 560)
+        let quickChat = CGRect(x: 500, y: 220, width: 420, height: 640)
+        let half = CGRect(x: 8, y: 46, width: 850, height: 1080)
+        XCTAssertTrue(WindowEligibility.isInsetOverlay(passkey, on: screen))
+        XCTAssertTrue(WindowEligibility.isInsetOverlay(quickChat, on: screen))
+        XCTAssertFalse(WindowEligibility.isInsetOverlay(half, on: screen))
+        XCTAssertFalse(WindowEligibility.occupiesLayout(layer: 0, bounds: passkey, on: screen))
+        XCTAssertFalse(WindowEligibility.occupiesLayout(layer: 3, bounds: quickChat, on: screen))
+        XCTAssertTrue(WindowEligibility.occupiesLayout(layer: 0, bounds: half, on: screen))
+    }
+
     func testRejectsOffscreenWindow() {
         let frame = CGRect(x: -1600, y: 100, width: 900, height: 700)
         XCTAssertFalse(WindowEligibility.isSubstantialFrame(frame, on: screen))

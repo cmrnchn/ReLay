@@ -79,9 +79,10 @@ enum WindowLayoutPlanner {
             spatialTree(frames, indices: second, screen: screen),
             max(0.15, min(0.85, fraction)))
     }
-    static func frames(plan: Plan, minimumSizes: [CGSize], maximumSizes: [CGSize]? = nil, fallbackFrames: [CGRect]? = nil, in screen: CGRect, gap: CGFloat) -> [CGRect]? {
+    static func frames(plan: Plan, minimumSizes: [CGSize], maximumSizes: [CGSize]? = nil, fallbackFrames: [CGRect]? = nil, in screen: CGRect, gap: CGFloat, centerX: CGFloat? = nil) -> [CGRect]? {
         guard !screen.isEmpty, !minimumSizes.isEmpty else { return nil }
         let rect = screen.insetBy(dx: gap / 2, dy: gap / 2)
+        let halfFraction = max(0, min(1, ((centerX ?? screen.midX) - rect.minX - gap / 2) / max(1, rect.width - gap)))
         let sizes = minimumSizes
         let maximums = maximumSizes ?? Array(repeating: CGSize(width: CGFloat.infinity, height: CGFloat.infinity), count: sizes.count)
         guard maximums.count == sizes.count, zip(sizes, maximums).allSatisfy({
@@ -96,7 +97,7 @@ enum WindowLayoutPlanner {
             if leftMin <= leftMax, rightMin <= rightMax, topMin <= topMax, bottomMin <= bottomMax,
                leftMin + rightMin <= width, topMin + bottomMin <= height,
                leftMax + rightMax >= width, topMax + bottomMax >= height {
-                let left = max(leftMin, width - rightMax, min((width / 2).rounded(), leftMax, width - rightMin))
+                let left = max(leftMin, width - rightMax, min((width * halfFraction).rounded(), leftMax, width - rightMin))
                 let top = max(topMin, height - bottomMax, min((height / 2).rounded(), topMax, height - bottomMin))
                 return [CGRect(x: rect.minX, y: rect.minY, width: left, height: top),
                         CGRect(x: rect.minX + left + gap, y: rect.minY, width: width - left, height: top),
@@ -111,19 +112,19 @@ enum WindowLayoutPlanner {
             trees = [spatialTree(current, indices: Array(current.indices), screen: screen)]
         case .grid:
             if sizes.count == 4 {
-                trees = [.split(false, .split(true, .leaf(0), .leaf(1), 0.5),
-                                      .split(true, .leaf(2), .leaf(3), 0.5), 0.5),
+                trees = [.split(false, .split(true, .leaf(0), .leaf(1), halfFraction),
+                                      .split(true, .leaf(2), .leaf(3), halfFraction), 0.5),
                          .split(true, .split(false, .leaf(0), .leaf(2), 0.5),
-                                     .split(false, .leaf(1), .leaf(3), 0.5), 0.5)]
+                                     .split(false, .leaf(1), .leaf(3), 0.5), halfFraction)]
             }
-            if sizes.count == 2 { trees = [.split(true, .leaf(0), .leaf(1), 0.5)] }
+            if sizes.count == 2 { trees = [.split(true, .leaf(0), .leaf(1), halfFraction)] }
             if sizes.count == 3 { trees = [.split(true, .leaf(0), .split(true, .leaf(1), .leaf(2), 0.5), 1.0 / 3)] }
         case .companions(let layout):
             guard (2...4).contains(sizes.count) else { return nil }
             let left: Bool, fraction: CGFloat
             switch layout {
-            case .leftHalf: left = true; fraction = 0.5
-            case .rightHalf: left = false; fraction = 0.5
+            case .leftHalf: left = true; fraction = halfFraction
+            case .rightHalf: left = false; fraction = 1 - halfFraction
             case .leftThird: left = true; fraction = 1.0 / 3
             case .rightThird: left = false; fraction = 1.0 / 3
             case .leftTwoThirds: left = true; fraction = 2.0 / 3

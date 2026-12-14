@@ -24,6 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Logger.log("application did finish launching", subsystem: "startup")
 
         ReLaySettings.migrateEnableAutoLayoutV4IfNeeded()
+        ReLaySettings.migrateSnapFeelV5IfNeeded()
         setupMenuBar()
         checkAccessibilityAndStart()
         checkConflicts()

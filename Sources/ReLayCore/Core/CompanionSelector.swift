@@ -46,6 +46,8 @@ enum CompanionSelector {
     ) -> Bool {
         guard !excluded.contains(candidate.bundleID) else { return false }
         guard WindowEligibility.isMutableApp(bundleID: candidate.bundleID) else { return false }
+        guard !WindowEligibility.staysFloating(bundleID: candidate.bundleID) else { return false }
+        guard !WindowEligibility.isInsetOverlay(candidate.frame, on: screen) else { return false }
         // Substantial document footprint — not a menu-bar dropdown or palette.
         return WindowEligibility.isSubstantialFrame(candidate.frame, on: screen)
     }

@@ -82,12 +82,33 @@ enum AXWindowOps {
         guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &ref) == .success,
               let list = ref as? [AXUIElement]
         else { return nil }
-        for win in list where includeUnmanaged || (forGesture ? isGestureWindow(win) : isStandardWindow(win)) {
-            guard let f = frame(win), WindowServerList.framesMatch(f, bounds, tolerance: tolerance)
-            else { continue }
-            return win
+        let candidates = list.filter { includeUnmanaged || (forGesture ? isGestureWindow($0) : isStandardWindow($0)) }
+        if let strict = candidates.first(where: { win in
+            guard let frame = frame(win) else { return false }
+            return WindowServerList.framesMatch(frame, bounds, tolerance: tolerance)
+        }) {
+            return strict
         }
-        return nil
+        return candidates
+            .filter { win in
+                guard let frame = frame(win) else { return false }
+                return WindowServerList.framesShareIdentity(frame, bounds, tolerance: max(tolerance, 24))
+            }
+            .max { lhs, rhs in
+                let left = frame(lhs).map { $0.intersection(bounds) } ?? .zero
+                let right = frame(rhs).map { $0.intersection(bounds) } ?? .zero
+                return left.width * left.height < right.width * right.height
+            }
+    }
+
+    /// Window-server id for this Accessibility window, including other Spaces.
+    static func serverWindowID(for window: AXUIElement) -> CGWindowID? {
+        guard let frame = frame(window) else { return nil }
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(window, &pid) == .success else { return nil }
+        return WindowServerList.bestEntry(
+            matching: frame, pid: pid, in: WindowServerList.windows(onScreenOnly: false)
+        )?.id
     }
 
     static func bundleID(for window: AXUIElement) -> String {
@@ -262,10 +283,13 @@ enum AXWindowOps {
     ///   must have already called `disableEnhancedUserInterface` for this app
     ///   (e.g. once at the start of a linked-resize session).
     /// - Parameter knownBefore: A fresh frame read immediately before this call;
-    ///   skips only the pre-write read, never post-write verification.
+    ///   skips the pre-write read.
+    /// - Parameter verify: When false, skip the read-back. Intermediate animation
+    ///   frames use this so a one-frame mismatch does not abort the settle.
+    ///   The final write still verifies.
     @discardableResult
     static func setFrame(_ window: AXUIElement, _ rect: CGRect, prepareApp: Bool = true,
-                         knownBefore: CGRect? = nil) -> Bool {
+                         knownBefore: CGRect? = nil, verify: Bool = true) -> Bool {
         guard isWritableFrame(rect) else {
             Logger.log(
                 "refusing undersized frame \(Int(rect.width))x\(Int(rect.height))",
@@ -286,19 +310,29 @@ enum AXWindowOps {
         let before = knownBefore ?? frame(window)
         let needsSize = before?.size != rect.size
         let needsPosition = before?.origin != rect.origin
+        if !needsSize && !needsPosition { return true }
         if needsSize { _ = AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeV) }
         let r2 = needsPosition ? AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posV) : .success
         let r3 = needsSize ? AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeV) : .success
+        guard r2 == .success, r3 == .success else { return false }
+        guard verify else { return true }
         guard let actual = frame(window) else { return false }
         if r2 == .success && r3 == .success,
            abs(actual.minX - rect.minX) < 4, abs(actual.minY - rect.minY) < 4 {
             let key = WindowKey(element: window)
             var minimum = observedMinimumSizes[key] ?? CGSize(width: minWritableWidth, height: minWritableHeight)
             var maximum = observedMaximumSizes[key] ?? CGSize(width: CGFloat.infinity, height: CGFloat.infinity)
-            if actual.width > rect.width + 4 { minimum.width = max(minimum.width, actual.width) }
-            if actual.height > rect.height + 4 { minimum.height = max(minimum.height, actual.height) }
-            if actual.width < rect.width - 4 { maximum.width = min(maximum.width, actual.width) }
-            if actual.height < rect.height - 4 { maximum.height = min(maximum.height, actual.height) }
+            // An ignored write reads back the old size. That is not a minimum.
+            // Record a clamp only when the window actually changed size and stopped short.
+            let sizeMoved = before.map {
+                abs($0.width - actual.width) > 4 || abs($0.height - actual.height) > 4
+            } ?? true
+            if sizeMoved {
+                if actual.width > rect.width + 4 { minimum.width = max(minimum.width, actual.width) }
+                if actual.height > rect.height + 4 { minimum.height = max(minimum.height, actual.height) }
+                if actual.width < rect.width - 4 { maximum.width = min(maximum.width, actual.width) }
+                if actual.height < rect.height - 4 { maximum.height = min(maximum.height, actual.height) }
+            }
             if observedMinimumSizes.count > 256 { observedMinimumSizes.removeAll(); observedMaximumSizes.removeAll() }
             observedMinimumSizes[key] = minimum
             observedMaximumSizes[key] = maximum

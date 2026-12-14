@@ -28,7 +28,8 @@ final class FloatingWindowLiveTests: XCTestCase {
         let start = try XCTUnwrap(AXWindowOps.frame(document))
         let screen = WindowRuntime.usableScreen(containing: start)
         let snapshotStarted = ProcessInfo.processInfo.systemUptime
-        XCTAssertTrue(FloatingWindowCollector.snapshot().obstacles.contains { CFEqual($0.window, panel) })
+        XCTAssertFalse(FloatingWindowCollector.snapshot().obstacles.contains { CFEqual($0.window, panel) },
+                       "A floating panel stays on top and is not a layout obstacle")
         print("FLOATING_COLLECTION_MS=\((ProcessInfo.processInfo.systemUptime - snapshotStarted) * 1000)")
         let warmStarted = ProcessInfo.processInfo.systemUptime
         for _ in 0..<5 { _ = FloatingWindowCollector.snapshot() }
@@ -80,8 +81,8 @@ final class FloatingWindowLiveTests: XCTestCase {
         try checkSpecialFixture(environment: "RELAY_FIXTURE_NARROW_PANEL") { panel, _ in
             let frame = try XCTUnwrap(AXWindowOps.frame(panel))
             XCTAssertLessThan(frame.height, 80)
-            XCTAssertTrue(FloatingWindowCollector.snapshot().obstacles.contains { CFEqual($0.window, panel) },
-                          "Small but real floating panels still reserve their footprint")
+            XCTAssertFalse(FloatingWindowCollector.snapshot().obstacles.contains { CFEqual($0.window, panel) },
+                           "A small floating panel stays on top and does not reserve a tile")
             XCTAssertEqual(AXWindowOps.frame(panel), frame)
         }
     }

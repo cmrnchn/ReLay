@@ -18,16 +18,14 @@ enum AutoLayoutEngine {
     static func frames(
         for count: Int,
         in screen: CGRect,
-        gap: CGFloat = 8
+        gap: CGFloat = 8, centerX: CGFloat? = nil
     ) -> [CGRect]? {
         guard !screen.isEmpty else { return nil }
         switch count {
-        case 1:
-            return [LayoutFrameResolver.frame(for: .fullscreen, in: screen, gap: gap)]
         case 2:
             return [
-                LayoutFrameResolver.frame(for: .leftHalf, in: screen, gap: gap),
-                LayoutFrameResolver.frame(for: .rightHalf, in: screen, gap: gap)
+                LayoutFrameResolver.frame(for: .leftHalf, in: screen, gap: gap, centerX: centerX),
+                LayoutFrameResolver.frame(for: .rightHalf, in: screen, gap: gap, centerX: centerX)
             ]
         case 3:
             return [
@@ -36,7 +34,7 @@ enum AutoLayoutEngine {
                 LayoutFrameResolver.frame(for: .rightThird, in: screen, gap: gap)
             ]
         case 4:
-            return grid2x2(in: screen, gap: gap)
+            return grid2x2(in: screen, gap: gap, centerX: centerX)
         default:
             return nil
         }
@@ -94,9 +92,9 @@ enum AutoLayoutEngine {
     }
 
     /// 2×2 quarters: [top-left, top-right, bottom-left, bottom-right].
-    static func grid2x2(in screen: CGRect, gap: CGFloat = 8) -> [CGRect]? {
-        let left = LayoutFrameResolver.frame(for: .leftHalf, in: screen, gap: gap)
-        let right = LayoutFrameResolver.frame(for: .rightHalf, in: screen, gap: gap)
+    static func grid2x2(in screen: CGRect, gap: CGFloat = 8, centerX: CGFloat? = nil) -> [CGRect]? {
+        let left = LayoutFrameResolver.frame(for: .leftHalf, in: screen, gap: gap, centerX: centerX)
+        let right = LayoutFrameResolver.frame(for: .rightHalf, in: screen, gap: gap, centerX: centerX)
         guard let (leftTop, leftBottom) = splitVertically(left, gap: gap),
               let (rightTop, rightBottom) = splitVertically(right, gap: gap)
         else { return nil }

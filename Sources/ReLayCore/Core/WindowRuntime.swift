@@ -148,7 +148,7 @@ public final class WindowRuntime: EventTapCaptureDelegate {
         if intent.phase == .began, let window {
             activeBundleID = AXWindowOps.bundleID(for: window)
             state.layout = LayoutFrameResolver.layout(
-                matching: startFrame, in: screen, gap: ReLaySettings.layoutPadding
+                matching: startFrame, in: screen, gap: ReLaySettings.layoutPadding, centerX: Self.tileCenterX(for: screen)
             )
         }
         let allowCenter = intent.phase == .began
@@ -157,7 +157,7 @@ public final class WindowRuntime: EventTapCaptureDelegate {
         let input  = Input(dx: intent.dx, dy: intent.dy,
                            phase: intent.phase, window: window,
                            screenFrame: screen, startFrame: startFrame,
-                           allowCenter: allowCenter)
+                           allowCenter: allowCenter, centerX: Self.tileCenterX(for: screen))
         let prev = state
         state    = reduce(state, input, config: config)
         apply(prev: prev, curr: state)
@@ -224,13 +224,14 @@ public final class WindowRuntime: EventTapCaptureDelegate {
             // Only record the new layout if the window was actually moved.
             var committedLayout = prev.layout
             if WindowMutabilityPolicy.decision(for: activeBundleID) == .allow {
+                rememberSnappedWindow(window)
                 let screen = gestureScreen.screen(for: .changed, startFrame: curr.startFrame,
                                                   resolve: Self.usableScreen)
                 // Snapshot companions before the primary grows — CG/AX matching
                 // is more reliable against the pre-fullscreen geometry.
                 let peers = otherWindows(excluding: window, on: screen)
                 let companionRegion = LayoutFrameResolver.companionFrames(
-                    for: curr.layout, count: 1, in: screen, gap: ReLaySettings.layoutPadding
+                    for: curr.layout, count: 1, in: screen, gap: ReLaySettings.layoutPadding, centerX: Self.tileCenterX(for: screen)
                 )
                 var arrangedPeers = false
                 if (1...3).contains(peers.count), !companionRegion.isEmpty,
@@ -241,7 +242,7 @@ public final class WindowRuntime: EventTapCaptureDelegate {
                         minimumSizes: group.map { AXWindowOps.minimumSize(for: $0) },
                         maximumSizes: group.map { AXWindowOps.maximumSize(for: $0) },
                         fallbackFrames: group.compactMap { AXWindowOps.frame($0) },
-                        in: screen, gap: ReLaySettings.layoutPadding),
+                        in: screen, gap: ReLaySettings.layoutPadding, centerX: Self.tileCenterX(for: screen)),
                         LayoutMotion.apply(windows: group, frames: targets,
                             duration: config.snapDuration, animated: ReLaySettings.snapAnimateEnabled,
                             screenHeight: NSScreen.screens.first?.frame.height ?? 0,
@@ -324,14 +325,14 @@ public final class WindowRuntime: EventTapCaptureDelegate {
         let peers = capturedPeers ?? otherWindows(excluding: primary, on: screen)
         let companions = peers.count <= 3 ? peers : Array(peers.prefix(1))
         let frames = LayoutFrameResolver.companionFrames(
-            for: layout, count: companions.count, in: screen, gap: ReLaySettings.layoutPadding
+            for: layout, count: companions.count, in: screen, gap: ReLaySettings.layoutPadding, centerX: Self.tileCenterX(for: screen)
         )
         guard !frames.isEmpty, frames.count == companions.count else { return }
         let height = NSScreen.screens.first?.frame.height ?? 0
         LayoutMotion.apply(
             windows: companions,
             frames: frames,
-            duration: max(0.2, config.snapDuration * 0.85),
+            duration: config.snapDuration * 0.85,
             animated: ReLaySettings.snapAnimateEnabled,
             screenHeight: height
         )
@@ -366,7 +367,7 @@ public final class WindowRuntime: EventTapCaptureDelegate {
         }
 
         if peers.count <= 3,
-           !LayoutFrameResolver.companionFrames(for: layout, count: 1, in: screen, gap: ReLaySettings.layoutPadding).isEmpty {
+           !LayoutFrameResolver.companionFrames(for: layout, count: 1, in: screen, gap: ReLaySettings.layoutPadding, centerX: Self.tileCenterX(for: screen)).isEmpty {
             for peer in peers { AXWindowOps.unminimize(peer.window) }
             let group = [primary] + peers.map(\.window)
             let plan = WindowLayoutPlanner.Plan.companions(layout)
@@ -374,7 +375,7 @@ public final class WindowRuntime: EventTapCaptureDelegate {
                 minimumSizes: group.map { AXWindowOps.minimumSize(for: $0) },
                         maximumSizes: group.map { AXWindowOps.maximumSize(for: $0) },
                         fallbackFrames: group.compactMap { AXWindowOps.frame($0) },
-                in: screen, gap: ReLaySettings.layoutPadding) {
+                in: screen, gap: ReLaySettings.layoutPadding, centerX: Self.tileCenterX(for: screen)) {
                 LayoutMotion.apply(windows: group, frames: targets, duration: config.snapDuration,
                     animated: ReLaySettings.snapAnimateEnabled, screenHeight: NSScreen.screens.first?.frame.height ?? 0,
                     plan: plan, screen: screen)
@@ -385,7 +386,7 @@ public final class WindowRuntime: EventTapCaptureDelegate {
         }
 
         let leftover = LayoutFrameResolver.companionFrames(
-            for: layout, count: 1, in: screen, gap: ReLaySettings.layoutPadding
+            for: layout, count: 1, in: screen, gap: ReLaySettings.layoutPadding, centerX: Self.tileCenterX(for: screen)
         ).first
         var restored: [AXUIElement] = []
         var restoredFrames: [CGRect] = []
@@ -414,7 +415,7 @@ public final class WindowRuntime: EventTapCaptureDelegate {
             LayoutMotion.apply(
                 windows: restored,
                 frames: restoredFrames,
-                duration: max(0.22, config.snapDuration),
+                duration: config.snapDuration,
                 animated: ReLaySettings.snapAnimateEnabled,
                 screenHeight: height
             )
@@ -435,13 +436,24 @@ public final class WindowRuntime: EventTapCaptureDelegate {
         }
     }
 
+    /// Remember the window-server id from an explicit snap so later layouts
+    /// reserve its real footprint after Accessibility drifts.
+    private func rememberSnappedWindow(_ window: AXUIElement) {
+        guard let id = AXWindowOps.serverWindowID(for: window) else { return }
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(window, &pid) == .success else { return }
+        let bounds = WindowServerList.entry(id: id)?.bounds ?? AXWindowOps.frame(window) ?? .zero
+        guard WindowServerList.isPanelFrame(bounds) else { return }
+        SnappedWindows.remember(id: id, pid: pid)
+    }
+
     /// All eligible companions on the current Space (front-to-back), excluding `primary`.
     private func otherWindows(excluding primary: AXUIElement, on screen: CGRect) -> [AXUIElement] {
         var primaryPID: pid_t = 0
         AXUIElementGetPid(primary, &primaryPID)
         let primaryFrame = AXWindowOps.frame(primary)
         let excluded = Bundle.main.bundleIdentifier.map { Set([$0]) } ?? []
-        let order = WindowServerList.onScreenOrder()
+        let order = WindowServerList.onScreenOrder(normalLayerOnly: false)
         var result: [AXUIElement] = []
 
         func appendUnique(_ win: AXUIElement) {
@@ -452,22 +464,38 @@ public final class WindowRuntime: EventTapCaptureDelegate {
         for (z, entry) in order.enumerated() {
             if let primaryFrame,
                entry.pid == primaryPID,
-               WindowServerList.framesMatch(entry.bounds, primaryFrame) {
+               WindowServerList.framesShareIdentity(entry.bounds, primaryFrame, tolerance: 24) {
                 continue
             }
-            guard WindowEligibility.isTileableCGEntry(
-                pid: entry.pid, bounds: entry.bounds, on: screen
-            ) else { continue }
             let bundleID = NSRunningApplication(processIdentifier: entry.pid)?.bundleIdentifier ?? ""
-            let candidate = CompanionSelector.Candidate(
-                id: z, frame: entry.bounds, bundleID: bundleID, zOrder: z
-            )
-            guard CompanionSelector.isEligible(candidate, on: screen, excludingBundleIDs: excluded)
-            else { continue }
+            if entry.layer == 0 {
+                guard WindowEligibility.isTileableCGEntry(
+                    pid: entry.pid, bounds: entry.bounds, on: screen
+                ) else { continue }
+                let candidate = CompanionSelector.Candidate(
+                    id: z, frame: entry.bounds, bundleID: bundleID, zOrder: z
+                )
+                guard CompanionSelector.isEligible(candidate, on: screen, excludingBundleIDs: excluded)
+                else { continue }
+            } else {
+                guard WindowEligibility.isTileableApp(pid: entry.pid),
+                      WindowEligibility.occupiesLayout(layer: entry.layer, bounds: entry.bounds, on: screen),
+                      WindowEligibility.isMutableApp(bundleID: bundleID),
+                      !excluded.contains(bundleID)
+                else { continue }
+            }
             if let win = AXWindowOps.window(pid: entry.pid, matching: entry.bounds)
                     ?? AXWindowOps.window(pid: entry.pid, matching: entry.bounds, tolerance: 24),
-               !CFEqual(win, primary),
-               WindowEligibility.isTileableWindow(win, on: screen) {
+               !CFEqual(win, primary) {
+                if let native = AXWindowOps.frame(win),
+                   !WindowServerList.framesMatch(native, entry.bounds, tolerance: WindowServerList.serverFrameTolerance) {
+                    continue
+                }
+                if entry.layer == 0 {
+                    guard WindowEligibility.isTileableWindow(win, on: screen) else { continue }
+                } else {
+                    guard AXWindowOps.isGestureWindow(win) else { continue }
+                }
                 appendUnique(win)
             }
         }
@@ -479,10 +507,14 @@ public final class WindowRuntime: EventTapCaptureDelegate {
                 guard let frame = AXWindowOps.frame(win) else { continue }
                 var pid: pid_t = 0
                 AXUIElementGetPid(win, &pid)
-                guard WindowServerList.zOrder(of: frame, pid: pid, in: order, tolerance: 24) != nil else { continue }
+                guard let server = WindowServerList.bestEntry(matching: frame, pid: pid, in: order, tolerance: 24)?.bounds
+                else { continue }
+                let occupied = WindowServerList.occupancyFrame(accessibility: frame, server: server)
+                guard WindowServerList.framesMatch(frame, server, tolerance: WindowServerList.serverFrameTolerance)
+                else { continue }
                 let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
                 let candidate = CompanionSelector.Candidate(
-                    id: result.count, frame: frame, bundleID: bundleID, zOrder: result.count
+                    id: result.count, frame: occupied, bundleID: bundleID, zOrder: result.count
                 )
                 guard CompanionSelector.isEligible(candidate, on: screen, excludingBundleIDs: excluded)
                 else { continue }
@@ -504,7 +536,7 @@ public final class WindowRuntime: EventTapCaptureDelegate {
         dividers.hideAll()
 
         let height = NSScreen.screens.first?.frame.height ?? 0
-        let duration = max(0.22, config.snapDuration)
+        let duration = config.snapDuration
         LayoutMotion.apply(
             windows: windows,
             frames: frames,
@@ -530,14 +562,14 @@ public final class WindowRuntime: EventTapCaptureDelegate {
         let bid = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
         guard WindowMutabilityPolicy.decision(for: bid) == .allow else { return }
         let frame = LayoutFrameResolver.frame(
-            for: .fullscreen, in: screen, gap: ReLaySettings.layoutPadding
+            for: .fullscreen, in: screen, gap: ReLaySettings.layoutPadding, centerX: Self.tileCenterX(for: screen)
         )
         dividers.hideAll()
         let height = NSScreen.screens.first?.frame.height ?? 0
         LayoutMotion.apply(
             windows: [window],
             frames: [frame],
-            duration: max(0.22, config.snapDuration),
+            duration: config.snapDuration,
             animated: ReLaySettings.snapAnimateEnabled,
             screenHeight: height
         )
@@ -553,6 +585,17 @@ public final class WindowRuntime: EventTapCaptureDelegate {
 
     // MARK: - Screen resolution (NSScreen — not AX)
     // Static so LayoutLibrary can call the single canonical implementation.
+
+    static func tileCenterX(for usable: CGRect) -> CGFloat? {
+        guard ReLaySettings.physicalScreenCenter, !usable.isEmpty,
+              let primary = NSScreen.screens.first else { return nil }
+        let target = NSScreen.screens.max { a, b in
+            let ar = CGRect(x: a.frame.minX, y: primary.frame.height - a.frame.maxY, width: a.frame.width, height: a.frame.height)
+            let br = CGRect(x: b.frame.minX, y: primary.frame.height - b.frame.maxY, width: b.frame.width, height: b.frame.height)
+            return ar.intersection(usable).area < br.intersection(usable).area
+        }
+        return target?.frame.midX
+    }
 
     static func usableScreen(containing frame: CGRect) -> CGRect {
         guard let primary = NSScreen.screens.first else { return .zero }
@@ -591,15 +634,15 @@ public final class WindowRuntime: EventTapCaptureDelegate {
     }
 
     // MARK: - Preview (AppKit only — no AX)
-    // Optional destination silhouette during a swipe ("where it will land").
-    // The old morphing ghost that traveled with the gesture is gone — it felt
-    // like a second window. Preview is off by default.
+    // A thin outline sits on the landing rect during a swipe. It does not travel
+    // with the window, and it is not a second blurred window.
 
     private func setupPreview() {
-        snapTargetOverlay = makeOverlay(material: .hudWindow, borderOpacity: 0.35)
+        snapTargetOverlay = makeOverlay()
     }
 
-    private func makeOverlay(material: NSVisualEffectView.Material, borderOpacity: CGFloat) -> NSWindow {
+    /// A hairline at the landing rect. No blurred fill — that read as a second window and cost a composite on every swipe update.
+    private func makeOverlay() -> NSWindow {
         let win = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
         win.isReleasedWhenClosed = false
         win.level = .popUpMenu
@@ -609,30 +652,17 @@ public final class WindowRuntime: EventTapCaptureDelegate {
         win.hasShadow = false
         win.collectionBehavior = [.transient, .ignoresCycle, .canJoinAllApplications, .fullScreenAuxiliary]
 
-        let vfx = NSVisualEffectView()
-        vfx.material = material
-        vfx.blendingMode = .withinWindow
-        vfx.state = .active
-        vfx.wantsLayer = true
-        vfx.layer?.cornerRadius = 14
-        vfx.layer?.masksToBounds = true
-        vfx.layer?.borderWidth = 1.25
-        vfx.layer?.borderColor = NSColor.white.withAlphaComponent(borderOpacity).cgColor
-
-        // Soft tint so the destination reads as a hint, not a second window.
-        let tint = NSView()
-        tint.wantsLayer = true
-        tint.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(0.12).cgColor
-        tint.translatesAutoresizingMaskIntoConstraints = false
-        vfx.addSubview(tint)
-        NSLayoutConstraint.activate([
-            tint.leadingAnchor.constraint(equalTo: vfx.leadingAnchor),
-            tint.trailingAnchor.constraint(equalTo: vfx.trailingAnchor),
-            tint.topAnchor.constraint(equalTo: vfx.topAnchor),
-            tint.bottomAnchor.constraint(equalTo: vfx.bottomAnchor),
-        ])
-
-        win.contentView = vfx
+        let stroke = NSView()
+        stroke.wantsLayer = true
+        stroke.layer?.backgroundColor = NSColor.clear.cgColor
+        stroke.layer?.cornerRadius = 12
+        stroke.layer?.borderWidth = 1.75
+        stroke.layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.95).cgColor
+        stroke.layer?.shadowColor = NSColor.controlAccentColor.cgColor
+        stroke.layer?.shadowOpacity = 0.45
+        stroke.layer?.shadowRadius = 10
+        stroke.layer?.shadowOffset = .zero
+        win.contentView = stroke
         return win
     }
 
@@ -647,37 +677,26 @@ public final class WindowRuntime: EventTapCaptureDelegate {
         guard progress > 0, let snap = snapTargetOverlay else { return }
 
         let tgt = axToAppKit(target)
-        let peakAlpha: CGFloat = 0.14
+        let alpha = min(0.95, 0.55 + progress * 0.4)
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || !ReLaySettings.snapAnimateEnabled {
             snap.setFrame(tgt, display: false)
-            snap.alphaValue = min(peakAlpha, progress * 0.2)
+            snap.alphaValue = min(0.75, alpha)
             if !snap.isVisible { snap.orderFront(nil) }
             return
         }
 
-        if !snap.isVisible {
-            snap.setFrame(tgt, display: false)
+        let appearing = !snap.isVisible
+        snap.setFrame(tgt, display: true)
+        if appearing {
             snap.alphaValue = 0
             snap.orderFront(nil)
             NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.2
-                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-                snap.animator().alphaValue = min(peakAlpha, progress * 0.2)
+                ctx.duration = 0.1
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                snap.animator().alphaValue = alpha
             }
-            return
-        }
-
-        // Retarget smoothly when the snap slot changes mid-gesture.
-        let frameDelta = abs(snap.frame.minX - tgt.minX)
-            + abs(snap.frame.minY - tgt.minY)
-            + abs(snap.frame.width - tgt.width)
-            + abs(snap.frame.height - tgt.height)
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = frameDelta > 8 ? 0.16 : 0.08
-            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1.0)
-            ctx.allowsImplicitAnimation = true
-            snap.animator().setFrame(tgt, display: true)
-            snap.animator().alphaValue = min(peakAlpha, 0.04 + progress * 0.1)
+        } else {
+            snap.alphaValue = alpha
         }
     }
 
@@ -700,8 +719,8 @@ public final class WindowRuntime: EventTapCaptureDelegate {
         }
 
         NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = min(0.24, max(0.14, config.snapDuration * 0.75))
-            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
+            ctx.duration = min(0.2, max(0.08, config.snapDuration * 0.7))
+            ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.8, 0.2, 1.0)
             snap.animator().alphaValue = 0
         }, completionHandler: {
             snap.orderOut(nil)

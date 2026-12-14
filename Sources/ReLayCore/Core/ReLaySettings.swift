@@ -21,6 +21,7 @@ public enum ReLaySettings {
         public static let snapAnimateEnabled = "snapAnimateEnabled"
         public static let autoLayoutEnabled = "autoLayoutEnabled"
         public static let layoutPadding = "layoutPadding"
+        public static let physicalScreenCenter = "physicalScreenCenter"
     }
 
     // MARK: - Defaults
@@ -30,16 +31,17 @@ public enum ReLaySettings {
         public static let cancelThreshold: Double = 25
         public static let actionThreshold: Double = 100
         public static let flickVelocity: Double = 800
-        public static let snapDuration: Double = 0.24
+        public static let snapDuration: Double = 0.18
         public static let snapHapticsEnabled = true
         public static let interceptionEnabled = true
-        /// Destination silhouette during swipe — off by default (was the "ghost").
-        public static let snapPreviewEnabled = false
+        /// Thin landing outline during a swipe. Off only when the user turns it off.
+        public static let snapPreviewEnabled = true
         public static let snapAnimateEnabled = true
         /// Auto-tile when a new window appears (2→halves, 3→thirds, 4→2×2 grid).
         public static let autoLayoutEnabled = true
         /// Gap between tiled windows and the screen edge (points).
         public static let layoutPadding: Double = 8
+        public static let physicalScreenCenter = false
     }
 
     // MARK: - Read
@@ -89,6 +91,10 @@ public enum ReLaySettings {
         CGFloat(nonNegativeDouble(forKey: Key.layoutPadding, default: Default.layoutPadding))
     }
 
+    public static var physicalScreenCenter: Bool {
+        bool(forKey: Key.physicalScreenCenter, default: Default.physicalScreenCenter)
+    }
+
     // MARK: - Write
 
     public static func set(_ value: Double, forKey key: String) {
@@ -113,10 +119,23 @@ public enum ReLaySettings {
         set(Default.snapAnimateEnabled, forKey: Key.snapAnimateEnabled)
         set(Default.autoLayoutEnabled, forKey: Key.autoLayoutEnabled)
         set(Default.layoutPadding, forKey: Key.layoutPadding)
+        set(Default.physicalScreenCenter, forKey: Key.physicalScreenCenter)
     }
 
     /// One-shot: turn auto-tile on for the 3rd/4th-window join behavior.
     /// Supersedes the earlier V3 force-off (tiny-window stacking is guarded now).
+    /// A stored cinematic settle (including the string "0.45") outran the snappy gesture thresholds.
+    /// Bring that one slow value back to the short settle. Later slider moves still stick.
+    public static func migrateSnapFeelV5IfNeeded() {
+        let flag = "didSnapFeelV5"
+        guard UserDefaults.standard.object(forKey: flag) == nil else { return }
+        UserDefaults.standard.set(true, forKey: flag)
+        if storedDouble(forKey: Key.snapDuration) >= 0.34 {
+            UserDefaults.standard.set(Default.snapDuration, forKey: Key.snapDuration)
+            postSettingsChanged()
+        }
+    }
+
     public static func migrateEnableAutoLayoutV4IfNeeded() {
         let flag = "didEnableAutoLayoutV4"
         guard UserDefaults.standard.object(forKey: flag) == nil else { return }
@@ -131,8 +150,15 @@ public enum ReLaySettings {
 
     // MARK: - Helpers
 
+    private static func storedDouble(forKey key: String) -> Double {
+        let object = UserDefaults.standard.object(forKey: key)
+        if let number = object as? NSNumber { return number.doubleValue }
+        if let text = object as? String { return Double(text) ?? 0 }
+        return 0
+    }
+
     private static func positiveDouble(forKey key: String, default defaultValue: Double) -> Double {
-        let stored = UserDefaults.standard.double(forKey: key)
+        let stored = storedDouble(forKey: key)
         return stored > 0 ? stored : defaultValue
     }
 

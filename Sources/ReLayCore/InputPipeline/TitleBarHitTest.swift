@@ -33,7 +33,7 @@ enum TitleBarHitTest {
         // under the pointer and AX would otherwise return the document behind.
         let order = WindowServerList.onScreenOrder(normalLayerOnly: false)
         guard let entry = candidate(at: point, in: order,
-            ownerAllowed: { WindowEligibility.isTileableApp(pid: $0) }) else { return nil }
+            ownerAllowed: { WindowEligibility.isMovableApp(pid: $0) }) else { return nil }
         if let window = AXWindowOps.window(at: point, forGesture: true),
            isGestureTarget(window),
            let frame = AXWindowOps.frame(window),
@@ -69,6 +69,6 @@ enum TitleBarHitTest {
         guard AXWindowOps.isGestureWindow(window) else { return false }
         var pid: pid_t = 0
         AXUIElementGetPid(window, &pid)
-        return WindowEligibility.isTileableApp(pid: pid)
+        return WindowEligibility.isMovableApp(pid: pid)
     }
 }

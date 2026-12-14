@@ -69,9 +69,8 @@ final class AutoLayoutEngineTests: XCTestCase {
         XCTAssertNil(AutoLayoutEngine.frames(for: 0, in: screen))
     }
 
-    func testLastSurvivingWindowFillsUsableScreen() {
-        XCTAssertEqual(AutoLayoutEngine.frames(for: 1, in: screen, gap: 8),
-                       [CGRect(x: 4, y: 29, width: 1504, height: 912)])
+    func testSingleWindowIsLeftAlone() {
+        XCTAssertNil(AutoLayoutEngine.frames(for: 1, in: screen, gap: 8))
     }
 
     func testTwoThirdsFramesAreBetweenHalfAndFullscreen() {

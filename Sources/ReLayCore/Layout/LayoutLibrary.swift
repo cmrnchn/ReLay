@@ -377,7 +377,7 @@ public final class LayoutLibrary: NSWindowController {
 
     // MARK: - Slot Assignment
 
-    private func assignApp(_ bundleID: String, toSlot slotID: Int) {
+    func assignApp(_ bundleID: String, toSlot slotID: Int) {
         guard restoreTask == nil else { return }
         // An app may own several windows; Apply resolves a distinct one per slot.
         slotAssignments[slotID] = bundleID
@@ -667,6 +667,8 @@ public final class LayoutLibrary: NSWindowController {
             canvasView?.setStatus("Fits the display and selected app size limits", canApply: !slotAssignments.isEmpty,
                                   applyTitle: selectedSavedID == nil ? "Apply Layout" : "Restore Workspace")
         } else {
+            // Keep the preview on this template. A failed fit must not leave the previous arrangement on screen.
+            canvasView?.switchTemplate(template, assignments: slotAssignments)
             let missing = !shortages(slotAssignments).isEmpty
             canvasView?.setStatus(missing ? "More app windows are needed. Open them or restore to launch missing apps." : "This arrangement cannot fit. Choose another layout or change the apps.",
                                   canApply: missing, applyTitle: missing ? "Check & Restore" : "Cannot Fit")

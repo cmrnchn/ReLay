@@ -11,7 +11,7 @@ enum LayoutFrameResolver {
     /// remembered floating frame takes precedence in the reducer.
     static let defaultFloatingSize = CGSize(width: 400, height: 400)
 
-    static func frame(for layout: WindowLayoutState, in screen: CGRect, gap: CGFloat = 8) -> CGRect {
+    static func frame(for layout: WindowLayoutState, in screen: CGRect, gap: CGFloat = 8, centerX: CGFloat? = nil) -> CGRect {
         let m = Metrics(screen: screen, gap: gap)
 
         switch layout {
@@ -30,10 +30,10 @@ enum LayoutFrameResolver {
             return m.rect(m.x0 + (m.w - cw) / 2, m.y0, m.x0 + (m.w + cw) / 2, m.maxY)
 
         case .leftHalf:
-            return m.rect(m.x0, m.y0, m.x0 + m.half, m.maxY)
+            return m.rect(m.x0, m.y0, max(m.x0 + 1, min(m.maxX - gap - 1, (centerX ?? screen.midX) - gap / 2)), m.maxY)
 
         case .rightHalf:
-            return m.rect(m.maxX - m.half, m.y0, m.maxX, m.maxY)
+            return m.rect(max(m.x0 + gap + 1, min(m.maxX - 1, (centerX ?? screen.midX) + gap / 2)), m.y0, m.maxX, m.maxY)
 
         case .leftTwoThirds:
             return m.rect(m.x0, m.y0, m.x0 + m.twoThirds, m.maxY)
@@ -72,10 +72,10 @@ enum LayoutFrameResolver {
         for primary: WindowLayoutState,
         count: Int,
         in screen: CGRect,
-        gap: CGFloat = 8
+        gap: CGFloat = 8, centerX: CGFloat? = nil
     ) -> [CGRect] {
         guard count > 0,
-              let region = complementaryRegion(for: primary, in: screen, gap: gap)
+              let region = complementaryRegion(for: primary, in: screen, gap: gap, centerX: centerX)
         else { return [] }
         let maxByHeight = max(
             1,
@@ -94,11 +94,11 @@ enum LayoutFrameResolver {
         matching rect: CGRect,
         in screen: CGRect,
         gap: CGFloat = 8,
-        tolerance: CGFloat = 12
+        tolerance: CGFloat = 12, centerX: CGFloat? = nil
     ) -> WindowLayoutState {
         guard !rect.isEmpty, !screen.isEmpty else { return .floating }
         for candidate in WindowLayoutState.allCases where candidate != .floating {
-            let f = frame(for: candidate, in: screen, gap: gap)
+            let f = frame(for: candidate, in: screen, gap: gap, centerX: centerX)
             if abs(f.minX - rect.minX) <= tolerance,
                abs(f.minY - rect.minY) <= tolerance,
                abs(f.width - rect.width) <= tolerance,
@@ -112,15 +112,15 @@ enum LayoutFrameResolver {
     private static func complementaryRegion(
         for primary: WindowLayoutState,
         in screen: CGRect,
-        gap: CGFloat
+        gap: CGFloat, centerX: CGFloat?
     ) -> CGRect? {
         let m = Metrics(screen: screen, gap: gap)
 
         switch primary {
         case .leftHalf:
-            return frame(for: .rightHalf, in: screen, gap: gap)
+            return frame(for: .rightHalf, in: screen, gap: gap, centerX: centerX)
         case .rightHalf:
-            return frame(for: .leftHalf, in: screen, gap: gap)
+            return frame(for: .leftHalf, in: screen, gap: gap, centerX: centerX)
         case .leftTwoThirds:
             return frame(for: .rightThird, in: screen, gap: gap)
         case .rightTwoThirds:
