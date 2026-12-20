@@ -1,5 +1,6 @@
 import Foundation
 import Cocoa
+import Darwin
 
 public enum Logger {
     private static let formatter: ISO8601DateFormatter = {
@@ -59,16 +60,30 @@ public enum Logger {
                 return
             }
             lock.unlock()
-            FileHandle.standardOutput.write(data)
-            if logHandle == nil {
-                let url = appLogURL
-                if !FileManager.default.fileExists(atPath: url.path) {
-                    FileManager.default.createFile(atPath: url.path, contents: nil)
-                }
-                logHandle = try? FileHandle(forWritingTo: url)
-                logHandle?.seekToEndOfFile()
+            // A launcher may have disconnected its stdout pipe. Only mirror
+            // to an interactive terminal, never depend on it for file logging.
+            if isatty(STDOUT_FILENO) == 1 {
+                try? FileHandle.standardOutput.write(contentsOf: data)
             }
-            logHandle?.write(data)
+            append(data, to: appLogURL, using: &logHandle)
+        }
+    }
+
+    static func append(_ data: Data, to url: URL, using handle: inout FileHandle?) {
+        do {
+            if handle == nil {
+                if !FileManager.default.fileExists(atPath: url.path) {
+                    try Data().write(to: url, options: .withoutOverwriting)
+                }
+                handle = try FileHandle(forWritingTo: url)
+                try handle?.seekToEnd()
+            }
+            try handle?.write(contentsOf: data)
+        } catch {
+            // Drop this batch rather than retry a possibly partial write.
+            // The next batch will reopen the file.
+            try? handle?.close()
+            handle = nil
         }
     }
 
@@ -115,17 +130,9 @@ public enum Logger {
     }
 
     private static func saveCrash(_ info: String) {
-        if let data = info.data(using: .utf8) {
-            if FileManager.default.fileExists(atPath: crashLogURL.path) {
-                if let fileHandle = try? FileHandle(forWritingTo: crashLogURL) {
-                    fileHandle.seekToEndOfFile()
-                    fileHandle.write(data)
-                    fileHandle.closeFile()
-                }
-            } else {
-                try? data.write(to: crashLogURL)
-            }
-        }
+        var handle: FileHandle?
+        append(Data(info.utf8), to: crashLogURL, using: &handle)
+        try? handle?.close()
     }
 
     private static func checkPreviousCrash() {
